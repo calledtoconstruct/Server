@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import {createHash} from 'node:crypto'
 import {lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile} from 'node:fs/promises'
 import os from 'node:os'
 import {join} from 'node:path'
@@ -131,7 +132,7 @@ function joinedScratch() {
 				const slice = data.subarray(offset, offset + (Number(args.length) || 0))
 				return {data: slice.toString('base64'), bytes: slice.length}
 			}
-			if (verb === 'scratch-hash') throw new Error('Unknown action')
+			if (verb === 'scratch-hash') return {sha256: createHash('sha256').update(stored.get(args.name)).digest('hex'), flushed: true}
 			if (verb === 'scratch-stat') return {size: stored.get(args.name)?.length ?? 0}
 			if (verb === 'scratch-delete') {
 				stored.delete(args.name)

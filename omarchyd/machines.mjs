@@ -24,7 +24,7 @@ import {remoteGuestAgentRun} from './remote-guest-agent.mjs'
 import {RpcError} from './rpc.mjs'
 import {backupClaims, claimAt, createWorkClaims, diskClaims, likeKindClaims, moveClaims, moveWorkClaims, resizeClaims, restoreClaims, startClaims, vmCreateClaims} from './resource/claims.mjs'
 import {internalOf, withInternal} from './resource/internal.mjs'
-import {canPull, copyAcross, downloadSize, openScratchWork, pullStreamToFile, pullToScratch, relayStream, scratchSha256, syncFile, writeScratchStream} from './resource/scratch-files.mjs'
+import {canPull, copyAcross, downloadSize, openScratchWork, pullStreamToFile, pullToScratch, relayStream, scratchSha256, syncDir, syncFile, writeScratchStream} from './resource/scratch-files.mjs'
 import {inspectDiskImage} from './machine-disk-image.mjs'
 import {createDiskPlaces, SYSTEM_PLACE} from './disk-places.mjs'
 import {hostdevXml, listHostUsb, parseUsbLive} from './usb.mjs'
@@ -529,7 +529,8 @@ export function createMachines({dataDir, catalogUrl = CATALOG_URL, fetchImpl = f
 		const recorded = kept?.usesScratch && kept.steps?.some((step) => step.operation === 'guest.move.write' && step.machineId === dest)
 			? !kept.steps.some((step) => step.operation === 'guest.move.copy')
 			: undefined
-		const files = recorded === false || plain.missing ? null : await directMoveFiles(m, {probe: true}).catch(() => null)
+		const reachable = dest === 'server' || (dest !== sourceId && HOST_ID.test(dest) && (await listedAgents()).some((a) => a.id === dest))
+		const files = recorded === false || plain.missing || !reachable ? null : await directMoveFiles(m, {probe: true}).catch(() => null)
 		const direct = recorded ?? Boolean(files)
 		const streamed = (files ?? []).reduce((sum, file) => sum + file.size, 0)
 		const scratch = moveWorkClaims({...move, guestBytes: Math.max(move.guestBytes, streamed), scratch: place, needed: true, sourceCopy: !direct})
@@ -951,8 +952,7 @@ export function createMachines({dataDir, catalogUrl = CATALOG_URL, fetchImpl = f
 			return fallback
 		}
 	}
-	async function remoteCall(hostId, name, args = {}) {
-		const timeout = vmTimeout(name)
+	async function remoteCall(hostId, name, args = {}, timeout = vmTimeout(name)) {
 		try {
 			return await connector.call(hostId, name, args, timeout)
 		} catch (error) {
@@ -6852,7 +6852,7 @@ function domainXml(m, kvm, uuid = '') {
 			liveCapable,
 		})
 		if (resourceGate && !internalOf(input).resourceSequence) {
-			const verdict = await resourceGate.preview(internalOf(input).moveProposal ?? moveProposalOf(dest, await moveClaimsOf(m, dest)))
+			const verdict = await resourceGate.preview((await internalOf(input).moveProposal?.()) ?? moveProposalOf(dest, await moveClaimsOf(m, dest)))
 			if (verdict.verdict === 'reject') preview.offline = {ok: false, warnings: [verdict.reasons.join(' ')]}
 		}
 		const choice = input?.choice
@@ -6936,16 +6936,17 @@ function domainXml(m, kvm, uuid = '') {
 		if (qcowDisks(m).some((d) => d.cache === 'unsafe')) return null
 		if (disks.some((d) => !GUEST_STREAM_FILE.test(d.file) || !MOVE_FILE.test(`${d.id}.qcow2`))) return null
 		const seed = keepsSeed(m)
-		const found = readJson(await remoteCall(hostOf(m), 'vm-guest-files', {guestId: m.id, disks, ...(seed ? {seed} : {}), ...(hash ? {hash} : {})}), null)
+		const found = readJson(await remoteCall(hostOf(m), 'vm-guest-files', {guestId: m.id, disks, ...(seed ? {seed} : {}), ...(hash ? {hash} : {})}, hash ? undefined : 60_000), null)
 		if (found?.ready !== true || !Array.isArray(found.files)) return null
 		const wanted = new Map(disks.map((d) => [`${d.id}.qcow2`, d.file]))
 		const files = []
 		for (const row of found.files) {
-			const {name, file, size, sha256} = row ?? {}
+			const {name, file, size, sha256, stamp} = row ?? {}
 			const known = wanted.has(name) ? wanted.get(name) === file : seed && name === 'seed.iso' && file === 'seed.iso'
 			if (!known || files.some((seen) => seen.name === name) || !Number.isSafeInteger(size) || size <= 0) return null
+			if (typeof stamp !== 'string' || !stamp) return null
 			if (hash && !/^[0-9a-f]{64}$/.test(String(sha256 ?? ''))) return null
-			files.push({name, file, size, sha256})
+			files.push({name, file, size, sha256, stamp})
 		}
 		if (![...wanted.keys()].every((name) => files.some((row) => row.name === name))) return null
 		if (probe) for (const {file} of files) if (!await canPull({connector, from: guestEndpoint(m, file)})) return null
@@ -6970,7 +6971,7 @@ function domainXml(m, kvm, uuid = '') {
 				throw new RpcError('BAD_GATEWAY', 'The scratch copy did not verify.')
 			}
 		}
-		const shape = (rows) => rows.map((row) => `${row.name}:${row.size}`).join()
+		const shape = (rows) => JSON.stringify(rows.map((row) => [row.name, row.size, row.stamp]))
 		const after = await directMoveFiles(m)
 		if (!after || shape(after) !== shape(files)) throw noLongerDirect(m)
 		const hashes = Object.fromEntries(files.filter((row) => row.name.endsWith('.qcow2')).map((row) => [row.name, row.sha256]))
@@ -7379,14 +7380,25 @@ function domainXml(m, kvm, uuid = '') {
 				if (work.kind !== 'joined') await mkdir(held, {recursive: true, mode: 0o700})
 				for (const row of sides) {
 					row.hash = await fileSha256(row.path)
-					if (row.name) await work.putFile(row.name, row.path)
-					else {
+					let kept
+					if (row.name) {
+						await work.putFile(row.name, row.path)
+						kept = (await work.flushedSha256?.(row.name)) ?? null
+						if (kept === null) {
+							for (const side of sides) await work.remove(side.name)
+							throw new RpcError('PRECONDITION_FAILED', 'The computer holding scratch needs a connector update before it can hold an exchange.')
+						}
+					} else {
 						await copyFile(row.path, row.copy)
 						await syncFile(row.copy)
+						kept = await heldHash(row)
 					}
-					if (await heldHash(row) !== row.hash) throw new RpcError('PRECONDITION_FAILED', 'The scratch copy did not verify.')
+					if (kept !== row.hash) throw new RpcError('PRECONDITION_FAILED', 'The scratch copy did not verify.')
 				}
-				if (work.kind !== 'joined') await syncFile(held).catch(() => {})
+				if (work.kind !== 'joined') {
+					await syncDir(held)
+					await syncDir(work.dir)
+				}
 				for (const row of sides) {
 					await rm(row.path)
 					cleared.push(row)
@@ -7457,9 +7469,14 @@ function domainXml(m, kvm, uuid = '') {
 		const choice = input?.choice
 		const internal = internalOf(input)
 		const holds = Boolean(resourceGate) && !internal.resourceResume && !internal.resourceSequence
-		const built = holds ? await moveClaimsOf(m, dest) : null
-		const proposal = built ? moveProposalOf(dest, built) : undefined
-		const preview = await movePreview(withInternal({id: m.id, hostId: dest, mode, choice, destinations: input?.destinations}, {resourceSequence: internal.resourceSequence, moveProposal: proposal}), ctx)
+		let built = null
+		let proposal
+		const moveProposal = holds ? async () => {
+			built = await moveClaimsOf(m, dest)
+			proposal = moveProposalOf(dest, built)
+			return proposal
+		} : undefined
+		const preview = await movePreview(withInternal({id: m.id, hostId: dest, mode, choice, destinations: input?.destinations}, {resourceSequence: internal.resourceSequence, moveProposal}), ctx)
 		if ((choice === 'start' || choice === 'copy' || choice === 'relocate') && preview.lent?.length && preview.storage?.ready !== true) {
 			const reason = preview.storage?.rows?.find((row) => row.reason)?.reason
 			throw new RpcError('PRECONDITION_FAILED', reason || 'The new computer isn’t ready for that yet.')

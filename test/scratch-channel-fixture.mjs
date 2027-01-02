@@ -56,7 +56,7 @@ export function fakeChannel({old = [], fail = null} = {}) {
 			if (verb === 'scratch-hash') {
 				if (old.includes(id)) throw new RpcError('BAD_GATEWAY', 'Unknown action')
 				if (!files.has(key)) throw new RpcError('BAD_GATEWAY', 'That scratch file isn’t there')
-				return {sha256: sha256(files.get(key))}
+				return {sha256: sha256(files.get(key)), flushed: true}
 			}
 			if (verb === 'scratch-convert') return files.set(scratchKey(id, args.dest), files.get(scratchKey(id, args.src))), {ok: true}
 			if (verb === 'scratch-scrub') return {ok: true}

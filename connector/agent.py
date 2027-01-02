@@ -8542,30 +8542,35 @@ def scratch_stat(args):
     return {"size": st.st_size if st else 0}
 
 
+def _flush_scratch(fd):
+    try:
+        os.fsync(fd)
+    except OSError as e:
+        if e.errno not in (errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS):
+            raise
+
+
 def scratch_hash(args):
     args = args or {}
     name = check_scratch_name(args.get("name"))
     with _existing_scratch_dir(args.get("folder")) as sdir:
         fd = open_scratch_file(sdir, name)
-        if sdir.fd is not None:
-            try:
-                os.fsync(sdir.fd)
-            except OSError:
-                pass
+        flushed = sdir.fd is not None
+        try:
+            if flushed:
+                _flush_scratch(fd)
+                _flush_scratch(sdir.fd)
+        except BaseException:
+            os.close(fd)
+            raise
     digest = hashlib.sha256()
     with os.fdopen(fd, "rb") as fh:
-        if not IS_WINDOWS:
-            try:
-                os.fsync(fd)
-            except OSError as e:
-                if e.errno not in (errno.EINVAL, errno.ENOTSUP):
-                    raise
         while True:
             raw = fh.read(1024 * 1024)
             if not raw:
                 break
             digest.update(raw)
-    return {"sha256": digest.hexdigest()}
+    return {"sha256": digest.hexdigest(), "flushed": flushed}
 
 
 def scratch_delete(args):

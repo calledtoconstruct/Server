@@ -243,7 +243,7 @@ async function moveEnv(t, {channel = fakeChannel(), local = false, seed = false,
 	await writeFile(join(data, 'machines', 'machines.json'), JSON.stringify({machines: [machine('abcd1234', disks, {hostId: SOURCE, ...extra})]}))
 	channel.files.set(guestKey(SOURCE, 'disk.qcow2'), body)
 	channel.files.set(guestKey(SOURCE, 'seed.iso'), seedBody)
-	const state = {ready: true, hash: null}
+	const state = {ready: true, hash: null, stamp: '1:2:3', timeouts: []}
 	const connector = vmConnector(channel, {
 		backup: {'disk0.qcow2': Buffer.from('copied'), 'machine.json': Buffer.from('{}')},
 		on: {'vm-guest-files': (id, args) => {
@@ -252,10 +252,15 @@ async function moveEnv(t, {channel = fakeChannel(), local = false, seed = false,
 			const rows = [...args.disks.map((d) => [`${d.id}.qcow2`, d.file]), ...(args.seed ? [['seed.iso', 'seed.iso']] : [])]
 			return JSON.stringify({ready: true, files: rows.map(([name, file]) => {
 				const bytes = channel.files.get(guestKey(id, file))
-				return {name, file, size: size ?? bytes.length, ...(args.hash ? {sha256: state.hash ?? sha256(bytes)} : {})}
+				return {name, file, size: size ?? bytes.length, stamp: state.stamp, ...(args.hash ? {sha256: state.hash ?? sha256(bytes)} : {})}
 			})})
 		}},
 	})
+	const call = connector.call
+	connector.call = (id, verb, args, timeout) => {
+		if (verb === 'vm-guest-files') state.timeouts.push({hash: args.hash === true, timeout})
+		return call(id, verb, args, timeout)
+	}
 	const machines = createMachines({
 		dataDir: data,
 		run: async (cmd, args = []) => {
@@ -372,6 +377,33 @@ test('a guest that starts while its disks stream stops the move', async (t) => {
 	await assert.rejects(env.move(DEST), {code: 'PRECONDITION_FAILED'})
 	assert.deepEqual(ops(env.g.held[0].scratchProposal.steps), DIRECT)
 	assert.equal(callsOf(channel, 'vm-backup').length + callsOf(channel, 'vm-backup-import').length + callsOf(channel, 'vm-undefine').length, 0)
+})
+
+test('a guest that ran and stopped while its disks streamed stops the move', async (t) => {
+	let env
+	const channel = fakeChannel({fail: (kind, _id, spec) => {
+		if (kind === 'pulled' && spec.store === 'guest') env.state.stamp = '1:9:9'
+	}})
+	env = await moveEnv(t, {channel})
+	await assert.rejects(env.move(DEST), {code: 'PRECONDITION_FAILED'})
+	assert.equal(callsOf(channel, 'vm-backup-import').length + callsOf(channel, 'vm-undefine').length, 0)
+	const unstamped = await moveEnv(t)
+	unstamped.state.stamp = undefined
+	assert.deepEqual(ops((await unstamped.machines.movePlan(unstamped.input())).scratchSteps), COPIED)
+})
+
+test('the check before a move is brief and skipped for an invalid destination', async (t) => {
+	const env = await moveEnv(t)
+	for (const dest of ['', SOURCE, 'nonsense', '999999999999']) {
+		await assert.rejects(env.move(dest))
+		await env.machines.movePlan(env.input(dest))
+	}
+	assert.deepEqual(env.state.timeouts, [])
+	await env.move(DEST)
+	const probes = env.state.timeouts.filter((row) => !row.hash)
+	assert.ok(probes.length >= 2)
+	for (const row of probes) assert.ok(row.timeout <= 60_000, String(row.timeout))
+	assert.ok(env.state.timeouts.find((row) => row.hash).timeout > 60 * 60_000)
 })
 
 test('the choice made before the hold decides how the move runs', async (t) => {
@@ -612,7 +644,7 @@ test('an exchange through scratch removes every original before writing', async 
 test('an exchange keeps every original when a later copy does not verify', async (t) => {
 	const channel = fakeChannel()
 	const call = channel.call
-	channel.call = async (id, verb, args) => (verb === 'scratch-hash' && args.name === 'bbbbbbbb-disk1.qcow2' ? {sha256: '0'.repeat(64)} : call(id, verb, args))
+	channel.call = async (id, verb, args) => (verb === 'scratch-hash' && args.name === 'bbbbbbbb-disk1.qcow2' ? {sha256: '0'.repeat(64), flushed: true} : call(id, verb, args))
 	const env = await exchangeEnv(t, {channel})
 	const inodes = await Promise.all(env.files.map(async (file) => (await stat(file)).ino))
 	await assert.rejects(env.exchange(), /did not verify/)
@@ -667,4 +699,90 @@ test('an exchange refuses two disks that are one file', async (t) => {
 	await symlink(env.files[0], env.files[2])
 	await assert.rejects(env.exchange(), {code: 'PRECONDITION_FAILED'})
 	assertSameBytes(await readFile(env.files[0]), env.before[0])
+})
+
+test('an exchange refuses joined copies the connector did not flush', async (t) => {
+	const unflushed = fakeChannel()
+	const call = unflushed.call
+	unflushed.call = async (id, verb, args) => {
+		const row = await call(id, verb, args)
+		return verb === 'scratch-hash' && args.name === 'bbbbbbbb-disk1.qcow2' ? {sha256: row.sha256} : row
+	}
+	for (const channel of [fakeChannel({old: [HOLD]}), unflushed]) {
+		const env = await exchangeEnv(t, {channel})
+		const inodes = await Promise.all(env.files.map(async (file) => (await stat(file)).ino))
+		await assert.rejects(env.exchange(), {code: 'PRECONDITION_FAILED'})
+		assertSameBytes(env.now(), env.before)
+		assert.deepEqual(await Promise.all(env.files.map(async (file) => (await stat(file)).ino)), inodes)
+		assert.equal(channel.files.size, 0)
+	}
+})
+
+async function watchSyncs(t, hook) {
+	const real = fs.promises.open
+	fs.promises.open = async (path, ...rest) => {
+		const fh = await real(path, ...rest)
+		const sync = fh.sync.bind(fh)
+		fh.sync = async () => {
+			await hook(String(path))
+			return sync()
+		}
+		return fh
+	}
+	syncBuiltinESMExports()
+	t.after(() => {
+		fs.promises.open = real
+		syncBuiltinESMExports()
+	})
+}
+
+const fsError = (code) => Object.assign(new Error(`sync failed: ${code}`), {code})
+const heldDir = (env) => join(env.scratch, 'modc-scratch', 'exchange-aaaaaaaa-bbbbbbbb')
+
+test('an exchange flushes folders before it removes originals or held copies', async (t) => {
+	for (const local of [true, false]) {
+		const log = []
+		const channel = fakeChannel()
+		const call = channel.call
+		channel.call = (id, verb, args) => (verb === 'scratch-delete' && log.push('rm held'), call(id, verb, args))
+		const env = await exchangeEnv(t, {local, channel})
+		await t.test(local ? 'local' : 'joined', async (s) => {
+			await watchSyncs(s, (path) => void log.push(`sync ${path}`))
+			watchFs(s, 'rename', (_from, to) => void log.push(`rename ${to}`))
+			watchFs(s, 'rm', (path) => void log.push(`rm ${path}`))
+			await env.exchange()
+		})
+		const removed = log.indexOf(`rm ${env.files[0]}`)
+		const dropped = log.indexOf(local ? `rm ${heldDir(env)}` : 'rm held')
+		assert.ok(removed >= 0 && dropped > removed)
+		if (local) for (const dir of [heldDir(env), dirname(heldDir(env))]) assert.ok(log.slice(0, removed).includes(`sync ${dir}`), dir)
+		for (const file of env.files) {
+			const at = log.indexOf(`rename ${file}`)
+			assert.ok(at > removed && log.slice(at, dropped).includes(`sync ${dirname(file)}`), file)
+		}
+	}
+})
+
+test('a folder that fails to flush stops the exchange unless flushing is unsupported', async (t) => {
+	for (const pick of [heldDir, (env) => dirname(heldDir(env)), (env) => dirname(env.files[0])]) {
+		const env = await exchangeEnv(t, {local: true})
+		await t.test('EIO', async (s) => {
+			await watchSyncs(s, (path) => {
+				if (path === pick(env)) throw fsError('EIO')
+			})
+			await assert.rejects(env.exchange(), /EIO/)
+		})
+		assertSameBytes(env.now(), env.before)
+		assert.equal(readdirSync(heldDir(env)).length, 4)
+	}
+	for (const code of ['EINVAL', 'ENOTSUP']) {
+		const env = await exchangeEnv(t, {local: true})
+		await t.test(code, async (s) => {
+			await watchSyncs(s, (path) => {
+				if (!path.includes('.qcow2') && !path.endsWith('.part')) throw fsError(code)
+			})
+			assert.equal(await env.exchange(), true)
+		})
+		assertSameBytes(env.now(), env.after)
+	}
 })

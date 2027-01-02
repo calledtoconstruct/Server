@@ -154,6 +154,23 @@ test('empty and missing files behave as before', async (t) => {
 	assert.deepEqual(channel.streams, [])
 })
 
+test('flushedSha256 answers only when the connector confirms the flush', async () => {
+	const body = Buffer.from('held')
+	const channel = fakeChannel()
+	channel.files.set(channel.scratchKey('box1', 'a'), body)
+	assert.equal(await (await open(channel)).flushedSha256('a'), sha256(body))
+	const old = fakeChannel({old: ['box1']})
+	old.files.set(old.scratchKey('box1', 'a'), body)
+	assert.equal(await (await open(old)).flushedSha256('a'), null)
+	assert.equal(old.verbs().includes('scratch-read'), false)
+	const unflushed = {...channel, call: async () => ({sha256: sha256(body)})}
+	assert.equal(await (await open(unflushed)).flushedSha256('a'), null)
+	const broken = {...channel, call: async () => {
+		throw new RpcError('BAD_GATEWAY', 'Input/output error')
+	}}
+	await assert.rejects((await open(broken)).flushedSha256('a'), /Input/)
+})
+
 test('sha256 asks the connector and falls back to chunks', async () => {
 	const body = randomBytes(SCRATCH_CHUNK + 9)
 	const channel = fakeChannel()
@@ -504,7 +521,7 @@ test('scratch copies cross the real connector channel', {timeout: 20000}, async 
 	const connector = {list: () => a.c.procedures['swarm.list'].run(), call: (...args) => a.c.call(...args), pullBackup: a.c.backup.pull, pushBackup: a.c.backup.push}
 	const work = await openScratchWork({place: {kind: 'joined', computerId: a.id, path: folder}, connector, guest: 'containers'})
 	await work.putFile('one', join(dir, 'local'))
-	assert.equal(await work.sha256('one'), sha256(body))
+	assert.equal(await work.flushedSha256('one'), sha256(body))
 	await work.getFile('one', join(dir, 'copy'))
 	assertSameBytes(await readFile(join(dir, 'copy')), body)
 	assert.equal(await work.writeStream('two', Readable.from(pieces(body, 50000)), {size: body.length}), body.length)

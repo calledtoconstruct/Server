@@ -198,6 +198,16 @@ async function writeAll(fh, buf, offset) {
 	}
 }
 
+const NO_DIR_SYNC = new Set(['EINVAL', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EISDIR'])
+
+export async function syncDir(path) {
+	try {
+		await syncFile(path)
+	} catch (error) {
+		if (!NO_DIR_SYNC.has(error?.code)) throw error
+	}
+}
+
 async function replaceFile(path, fill, mode) {
 	const link = await lstat(path).catch(() => null)
 	const dest = link?.isSymbolicLink() ? await realpath(path) : path
@@ -219,6 +229,7 @@ async function replaceFile(path, fill, mode) {
 			return false
 		}
 		await rename(part, dest)
+		if (mode !== undefined) await syncDir(dirname(dest))
 		return true
 	} catch (error) {
 		await rm(part, {force: true}).catch(() => {})
@@ -562,6 +573,17 @@ function joinedScratch({place, connector, guest}) {
 		channel = await run()
 		return channel
 	}
+	const remoteHash = async (file) => {
+		if (!hashes || !connector?.call) return null
+		try {
+			const row = await connector.call(place.computerId, 'scratch-hash', {folder, guest, name: file}, HASH_MS)
+			if (typeof row?.sha256 === 'string' && /^[0-9a-f]{64}$/.test(row.sha256)) return row
+		} catch (error) {
+			if (!unknownAction(error)) throw error
+		}
+		hashes = false
+		return null
+	}
 	const push = (file, size, read) => viaChannel(size, 'pushBackup', () => pushStream({connector, to: endpoint(file), size, read}))
 	return {
 		kind: 'joined',
@@ -587,16 +609,11 @@ function joinedScratch({place, connector, guest}) {
 		},
 		async sha256(name) {
 			const file = scratchName(name)
-			if (hashes && connector?.call) {
-				try {
-					const row = await connector.call(place.computerId, 'scratch-hash', {folder, guest, name: file}, HASH_MS)
-					if (typeof row?.sha256 === 'string' && /^[0-9a-f]{64}$/.test(row.sha256)) return row.sha256
-				} catch (error) {
-					if (!unknownAction(error)) throw error
-				}
-				hashes = false
-			}
-			return chunkedSha256(this, file)
+			return (await remoteHash(file))?.sha256 ?? chunkedSha256(this, file)
+		},
+		async flushedSha256(name) {
+			const row = await remoteHash(scratchName(name))
+			return row?.flushed === true ? row.sha256 : null
 		},
 		async writeStream(name, readable, {size, onChunk} = {}) {
 			const reader = byteReader(readable, onChunk)

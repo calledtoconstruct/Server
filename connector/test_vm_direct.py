@@ -1,3 +1,4 @@
+import errno
 import hashlib
 import importlib.util
 import json
@@ -180,6 +181,19 @@ class GuestFilesTests(Case):
         self.assertEqual(found[0]["sha256"], hashlib.sha256(self.body).hexdigest())
         self.assertEqual(found[1]["sha256"], hashlib.sha256(b"seed").hexdigest())
 
+    def test_the_stamp_changes_when_a_disk_is_rewritten(self):
+        first = self.files()["files"][0]["stamp"]
+        self.assertIsInstance(first, str)
+        self.assertEqual(self.files(hash=True)["files"][0]["stamp"], first)
+        self.put(self.disk, self.body)
+        os.utime(self.disk, ns=(1_700_000_000_000_000_001, 1_700_000_000_000_000_001))
+        second = self.files()["files"][0]["stamp"]
+        self.assertNotEqual(second, first)
+        self.assertIn("1700000000000000001", second)
+        spare = self.put(self.disk + ".new", self.body)
+        os.replace(spare, self.disk)
+        self.assertNotEqual(self.files()["files"][0]["stamp"], second)
+
     def test_a_guest_that_is_not_stopped_is_not_ready(self):
         for state in ("running", "paused", "in shutdown"):
             self.state = state
@@ -342,8 +356,27 @@ class ScratchFlushTests(Case):
 
         with mock.patch.object(agent, "DATA_DIR", self.data), mock.patch.object(agent.os, "fsync", fsync):
             found = agent.scratch_hash({"folder": folder, "name": "held.qcow2"})
-        self.assertEqual(found["sha256"], hashlib.sha256(b"held").hexdigest())
+        self.assertEqual(found, {"sha256": hashlib.sha256(b"held").hexdigest(), "flushed": True})
         self.assertEqual(sorted(synced), [False, True])
+
+    def test_only_an_unsupported_folder_flush_is_ignored(self):
+        folder = os.path.join(self.root, "chosen")
+        self.put(os.path.join(folder, "modc-scratch", "held.qcow2"), b"held")
+
+        def failing(code):
+            def fsync(fd):
+                if stat.S_ISDIR(os.fstat(fd).st_mode):
+                    raise OSError(code, os.strerror(code))
+            return fsync
+
+        args = {"folder": folder, "name": "held.qcow2"}
+        with mock.patch.object(agent, "DATA_DIR", self.data):
+            for code in (errno.EINVAL, errno.ENOTSUP):
+                with mock.patch.object(agent.os, "fsync", failing(code)):
+                    self.assertIs(agent.scratch_hash(args)["flushed"], True)
+            with mock.patch.object(agent.os, "fsync", failing(errno.EIO)):
+                with self.assertRaises(OSError):
+                    agent.scratch_hash(args)
 
 
 if __name__ == "__main__":

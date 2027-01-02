@@ -2280,6 +2280,10 @@ def plain_file_size(path):
         return 0
     return st.st_size if stat.S_ISREG(st.st_mode) and st.st_nlink == 1 else 0
 
+def guest_stamp(path):
+    st = os.lstat(path)
+    return "%d:%d:%d" % (st.st_ino, st.st_mtime_ns, st.st_ctime_ns)
+
 def do_guest_files(args, stdin, run, data_dir):
     guest_id = parse_guest_id(args[0])
     if isinstance(stdin, str) and len(stdin) > 1_000_000:
@@ -2313,15 +2317,20 @@ def do_guest_files(args, stdin, run, data_dir):
         if not size or re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*", file) is None:
             return not_ready
         try:
+            stamp = guest_stamp(path)
             if not standalone_qcow(run, path, moving=True):
                 return not_ready
         except OSError:
             return not_ready
-        files.append({"name": name, "file": file, "size": size})
+        files.append({"name": name, "file": file, "size": size, "stamp": stamp})
     if seed:
-        size = plain_file_size(os.path.join(guest, "seed.iso"))
+        path = os.path.join(guest, "seed.iso")
+        size = plain_file_size(path)
         if size:
-            files.append({"name": "seed.iso", "file": "seed.iso", "size": size})
+            try:
+                files.append({"name": "seed.iso", "file": "seed.iso", "size": size, "stamp": guest_stamp(path)})
+            except OSError:
+                return not_ready
     if hashed:
         for row in files:
             row["sha256"] = file_sha256(os.path.join(guest, row["file"]))
