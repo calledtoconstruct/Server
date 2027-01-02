@@ -49,7 +49,7 @@ import {containerAgent, guestAgent, isContainerAgent, isGuestAgent} from '../swa
 import {useSwarm} from '../swarm/Swarm'
 import {useStatView} from '../fleet/StatRegion'
 import {GaugeCluster, type GaugeModel} from '../fleet/serverGauges'
-import type {TransferJob} from '../transfers/TransferJobs'
+import {useTransferJobs} from '../transfers/useTransferJobs'
 import type {PortSample} from '../home/network'
 import {readingWhen} from '../spark'
 import {LookIcon, lookKey, useLooks} from '../fleet/looks'
@@ -157,11 +157,7 @@ export function Home({onOpenApp, go}: {onOpenApp: (app: UserApp) => void; go: (t
 		queryFn: () => loadPerformanceHistory(historyIds),
 		refetchInterval: 60_000,
 	})
-	const jobs = useQuery({
-		queryKey: ['transfers.list'],
-		queryFn: () => query<TransferJob[]>('transfers.list'),
-		refetchInterval: 2_000,
-	})
+	const jobs = useTransferJobs()
 	const signIns = useQuery({
 		queryKey: ['home.signIns'],
 		queryFn: () => query<SignInSession[] | null>('home.signIns'),

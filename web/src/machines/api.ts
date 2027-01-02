@@ -1,7 +1,7 @@
 import {useMutation, useQuery, useQueryClient} from '@tanstack/react-query'
 
 import {mutate, query, type PortForward} from '../api'
-import {usePaceInterval} from '../data'
+import {usePacedInterval, usePaceInterval} from '../data'
 import {useToast} from '../ui'
 import {fetchStats, statsQueryKey} from './statsQuery'
 
@@ -89,7 +89,10 @@ export const useMachineDetails = (id: string | null) => {
 		},
 	})
 }
-export const useNode = (id?: string) => useQuery({queryKey: ['machines.node', id ?? 'server'], queryFn: () => query<NodeInfo>('machines.node', id ? {id} : undefined), refetchInterval: 15_000, staleTime: 10_000})
+export const useNode = (id?: string) => {
+	const refetchInterval = usePacedInterval(id || 'server', 'machines', 15_000)
+	return useQuery({queryKey: ['machines.node', id ?? 'server'], queryFn: () => query<NodeInfo>('machines.node', id ? {id} : undefined), refetchInterval, staleTime: 10_000})
+}
 export const useStats = (id: string | null, enabled = true) => {
 	const refetchInterval = usePaceInterval(id || 'server', 'machineStats', 3_000)
 	return useQuery({
@@ -99,7 +102,10 @@ export const useStats = (id: string | null, enabled = true) => {
 		refetchInterval,
 	})
 }
-export const useBackups = (id?: string | null) => useQuery({queryKey: ['machines.backups', id ?? 'all'], queryFn: () => query<Backup[]>('machines.backups', id ? {id} : {}), refetchInterval: 15_000})
+export const useBackups = (id?: string | null) => {
+	const refetchInterval = usePacedInterval(id || 'list', 'machines', 15_000)
+	return useQuery({queryKey: ['machines.backups', id ?? 'all'], queryFn: () => query<Backup[]>('machines.backups', id ? {id} : {}), refetchInterval})
+}
 
 export function useMachineAction() {
 	const qc = useQueryClient()

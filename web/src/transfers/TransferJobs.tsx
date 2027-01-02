@@ -4,6 +4,7 @@ import {useQuery, useQueryClient} from '@tanstack/react-query'
 import {mutate, query} from '../api'
 import {arrangeTransfers, canClearTransfer, downloadReady, transferCounts, transferPercent, transferRate, transferRateSum} from './counts'
 import {claimReadyDownload} from './downloadClaim'
+import {useTransferJobs} from './useTransferJobs'
 import {useDesktop} from '../desktop/context'
 import {Icon} from '../icons'
 import {OPEN_TRANSFER} from '../toasts/open'
@@ -150,8 +151,12 @@ function itemWord(state: string) {
 export function TransferDetail({id, onClose, onOpenFolder, sheet}: {id: string; onClose?: () => void; onOpenFolder?: (folder: string) => void; sheet?: boolean}) {
 	const toast = useToast()
 	const qc = useQueryClient()
-	const jobs = useQuery({queryKey: ['transfers.list'], queryFn: () => query<TransferJob[]>('transfers.list'), refetchInterval: 2000})
+	const jobs = useTransferJobs()
 	const job = jobs.data?.find((row) => row.id === id) ?? null
+	const missing = !!jobs.data && !job
+	useEffect(() => {
+		if (missing) void qc.invalidateQueries({queryKey: ['transfers.list']}, {cancelRefetch: false})
+	}, [missing, id, qc])
 	const [busy, setBusy] = useState(false)
 	const run = async (path: 'transfers.resume' | 'transfers.cancel' | 'transfers.dismiss') => {
 		if (!job || busy) return
@@ -220,7 +225,7 @@ export function TransferDetail({id, onClose, onOpenFolder, sheet}: {id: string; 
 export function TransferJobs({kinds, presentation, onOpenFolder, backupScope}: {kinds: TransferKind[]; presentation: 'shelf' | 'section'; onOpenFolder?: (folder: string) => void; backupScope?: 'files' | 'machines'}) {
 	const desk = useDesktop()
 	const qc = useQueryClient()
-	const jobs = useQuery({queryKey: ['transfers.list'], queryFn: () => query<TransferJob[]>('transfers.list'), refetchInterval: 2000})
+	const jobs = useTransferJobs()
 	const toast = useToast()
 	const [sheetId, setSheetId] = useState<string | null>(null)
 	const [clearing, setClearing] = useState<string | null>(null)

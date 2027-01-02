@@ -4,7 +4,7 @@ import {useQuery, useQueryClient} from '@tanstack/react-query'
 import {mutate, query, type Machine, type PortForward, type UserApp} from '../../api'
 import {useDesktop} from '../../desktop/context'
 import {openMachineTerminal, openRemoteDesktop} from '../../desktop/openScreen'
-import {useBootstrap, useMachineTabs, useMachines} from '../../data'
+import {useBootstrap, useMachineTabs, useMachines, usePacedInterval} from '../../data'
 import {PollPaceControl} from '../../PollPaceControl'
 import {GuestClips} from '../../clips/GuestClips'
 import {GuestLive} from '../../fleet/GuestLive'
@@ -460,7 +460,8 @@ function VmBackups({d, hostId, folderBackups}: {d: MachineDetails; hostId?: stri
 	const qc = useQueryClient()
 	const backups = useBackups(d.id)
 	const backupRows = backupListView(backups)
-	const status = useQuery({queryKey: ['machines.backupStatus', d.id], queryFn: () => query<BackupPlaceStatus>('machines.backupStatus', {id: d.id}), refetchInterval: 15_000})
+	const statusPace = usePacedInterval(d.id, 'machines', 15_000)
+	const status = useQuery({queryKey: ['machines.backupStatus', d.id], queryFn: () => query<BackupPlaceStatus>('machines.backupStatus', {id: d.id}), refetchInterval: statusPace})
 	const destOffline = status.data?.destOffline === true
 	const hostGone = status.data?.hostGone === true
 	const refreshPlace = () => {

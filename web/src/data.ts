@@ -16,7 +16,8 @@ import {
 import {OFFLINE_ACTION_MESSAGE, isBrowserOnline} from './connection'
 import type {PostureSummary} from './fleet/statView'
 import {isOwner} from './isOwner'
-import {browserMs, resolvePace, type BrowserKey, type PaceSnapshot} from './pollPace'
+import {pacedInterval, scopeLevel} from './pollInterval'
+import {browserMs, type BrowserKey, type PaceSnapshot} from './pollPace'
 import {applyOptimisticAppState, rollbackOptimisticAppState} from './optimisticApps'
 import {isAppBusy, useToast} from './ui'
 
@@ -76,8 +77,11 @@ export function useKeyboardLayout() {
 export function usePaceInterval(scope: 'server' | 'list' | string, key: BrowserKey, fallback: number): number {
 	const snap = usePaceSnapshot().data
 	if (!snap) return fallback
-	const level = scope === 'list' ? snap.listLevel : scope === 'server' ? resolvePace(snap.level, snap.overrides.server ?? null) : resolvePace(snap.level, snap.overrides[scope] ?? null)
-	return browserMs(snap, level, key)
+	return browserMs(snap, scopeLevel(snap, scope), key)
+}
+
+export function usePacedInterval(scope: 'server' | 'list' | string, key: BrowserKey, normal: number): number {
+	return pacedInterval(usePaceSnapshot().data, scope, key, normal)
 }
 
 const statsQuery = {

@@ -231,9 +231,21 @@ export async function query<T>(path: string, input?: unknown, options?: RequestO
 	return body.data
 }
 
+const mutationWatchers = new Set<(path: string) => () => void>()
+
+export function watchMutations(watcher: (path: string) => () => void) {
+	mutationWatchers.add(watcher)
+	return () => void mutationWatchers.delete(watcher)
+}
+
 export async function mutate<T = unknown>(path: string, input?: unknown, options?: RequestOptions): Promise<T> {
-	const body = await post<{data: T}>(`/api/rpc/${path}`, {input}, options, SLOW_RPC.has(path) ? SLOW_TIMEOUT_MS : DEFAULT_TIMEOUT_MS)
-	return body.data
+	const ended = [...mutationWatchers].map((watcher) => watcher(path))
+	try {
+		const body = await post<{data: T}>(`/api/rpc/${path}`, {input}, options, SLOW_RPC.has(path) ? SLOW_TIMEOUT_MS : DEFAULT_TIMEOUT_MS)
+		return body.data
+	} finally {
+		for (const end of ended) end()
+	}
 }
 
 export type Bootstrap = {

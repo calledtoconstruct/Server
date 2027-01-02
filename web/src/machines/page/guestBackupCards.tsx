@@ -4,6 +4,7 @@ import {useQuery, useQueryClient} from '@tanstack/react-query'
 import {query} from '../../api'
 import {nameProblemOf, TextField} from '../../containers/CreateContainerSheet'
 import {bytes as containerBytes, useContainerAction, useContainers, type Backup as ContainerBackupRow, type Container} from '../../containers/containerModel'
+import {usePacedInterval} from '../../data'
 import {SERVER_FLEET_ID} from '../../fleet/list'
 import {bytes, useConfirm, useToast} from '../../ui'
 import {useBackups, useMachineAction, useMachineDetails, when, type MachineDetails} from '../api'
@@ -26,7 +27,8 @@ function GuestBackupBody({d, hostId}: {d: MachineDetails; hostId?: string}) {
 	const qc = useQueryClient()
 	const backups = useBackups(d.id)
 	const backupRows = backupListView(backups)
-	const status = useQuery({queryKey: ['machines.backupStatus', d.id], queryFn: () => query<BackupPlaceStatus>('machines.backupStatus', {id: d.id}), refetchInterval: 15_000})
+	const statusPace = usePacedInterval(d.id, 'machines', 15_000)
+	const status = useQuery({queryKey: ['machines.backupStatus', d.id], queryFn: () => query<BackupPlaceStatus>('machines.backupStatus', {id: d.id}), refetchInterval: statusPace})
 	const destOffline = status.data?.destOffline === true
 	const hostGone = status.data?.hostGone === true
 	const refreshPlace = () => {
