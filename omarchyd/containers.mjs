@@ -4665,24 +4665,37 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 		if (dest === source) throw new RpcError('BAD_REQUEST', `${n} is already on that computer`)
 		const moveKey = `${source}\0${n}`
 		if (movingContainers.has(moveKey)) throw new RpcError('CONFLICT', `${n} is already moving`)
+		const internal = internalOf(input)
+		const checkedPreview = async (resourceSequence) => {
+			const checked = await movePreview(withInternal(input, {resourceSequence}))
+			if (mode === 'live' && !checked.live.ok) throw new RpcError('PRECONDITION_FAILED', checked.live.reason || 'That computer can’t take this container while it is running')
+			if (mode === 'offline' && !checked.offline.ok) throw new RpcError('PRECONDITION_FAILED', checked.offline.warnings[0] || 'That computer can’t take this container')
+			return checked
+		}
+		if (resourceGate && !internal.resourceResume && !internal.resourceSequence) {
+			await checkedPreview(false)
+			const row = (await list()).find((c) => c.name === n)
+			const job = await resourceGate.hold(containerMoveProposal({guestBytes: containerBytes(row), sourceId: source === 'server' ? 'server' : source, destId: dest === 'server' ? 'server' : dest}))
+			const held = {job, taken: false}
+			try {
+				return await move(withInternal({...input, hostId: source}, {resourceResume: true, resourceJob: job, held}), ctx)
+			} catch (error) {
+				if (job && !held.taken) await resourceGate.finish(job).catch(() => {})
+				throw error
+			}
+		}
+		if (internal.held) internal.held.taken = true
 		movingContainers.add(moveKey)
 		const holdKey = `${dest}\0${n}`
 		holdMovedConnector(holdKey)
 		const gate = startGate()
 		const choice = input?.choice
 		let preview
-		const internal = internalOf(input)
-		let resourceJob = internal.resourceJob
+		const resourceJob = internal.resourceJob
 		let file
 		let useScratch = false
 		try {
-			preview = await movePreview(withInternal(input, {resourceSequence: internal.resourceSequence}))
-			if (mode === 'live' && !preview.live.ok) throw new RpcError('PRECONDITION_FAILED', preview.live.reason || 'That computer can’t take this container while it is running')
-			if (mode === 'offline' && !preview.offline.ok) throw new RpcError('PRECONDITION_FAILED', preview.offline.warnings[0] || 'That computer can’t take this container')
-		if (resourceGate && !internal.resourceResume && !internal.resourceSequence) {
-			const row = (await list()).find((c) => c.name === n)
-			resourceJob = await resourceGate.hold(containerMoveProposal({guestBytes: containerBytes(row), sourceId: source === 'server' ? 'server' : source, destId: dest === 'server' ? 'server' : dest}))
-		}
+			preview = await checkedPreview(internal.resourceSequence || Boolean(internal.held))
 			if ((choice === 'start' || choice === 'copy' || choice === 'relocate') && preview.lent?.length && preview.storage?.ready !== true) {
 				const reason = preview.storage?.rows?.find((row) => row.reason)?.reason
 				throw new RpcError('PRECONDITION_FAILED', reason || 'The new computer isn’t ready for that yet.')

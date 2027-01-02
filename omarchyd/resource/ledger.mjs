@@ -4,6 +4,7 @@ import {readJsonState, writeAtomic} from '../atomic.mjs'
 import {holdsQueue} from './evaluate.mjs'
 
 const SECRET = /pass|secret|token|key|credential/i
+const PRIVATE = /env$|^env|environment|setup|userdata|cloudinit|cloudconfig|config|compose|script$|^script|command|preseed|kickstart|autoinstall|answerfile|runcmd|auth|cert|cookie|bearer|licen[cs]e|private|pwd|^(pin|otp|totp|vars|variables|values|settings|seed|payload|content|contents)$/
 const HISTORY = 50
 const NOTE_LENGTH = 400
 
@@ -16,6 +17,27 @@ function clean(value) {
 		out[key] = clean(item)
 	}
 	return out
+}
+
+function filled(value) {
+	if (value == null || value === '' || value === false) return false
+	return typeof value !== 'object' || Object.keys(value).length > 0
+}
+
+export function privateField(key, value) {
+	if (SECRET.test(key)) return true
+	return PRIVATE.test(key.toLowerCase().replace(/[^a-z0-9]/g, '')) && filled(value)
+}
+
+function hasPrivate(value) {
+	if (Array.isArray(value)) return value.some(hasPrivate)
+	if (!value || typeof value !== 'object') return false
+	return Object.entries(value).some(([key, item]) => privateField(key, item) || hasPrivate(item))
+}
+
+function resumeOf({procedure, input, userId, resumable}) {
+	if (resumable === false || hasPrivate(input)) return {procedure, userId, resumable: false}
+	return {procedure, input: structuredClone(input ?? {}), userId}
 }
 
 function stepsOf(proposal) {
@@ -36,7 +58,8 @@ function finished(row) {
 	return row.state === 'confirmed' || row.state === 'released'
 }
 
-function fromDisk(row) {
+function fromDisk(stored) {
+	const row = stored?.resume ? {...stored, resume: resumeOf(stored.resume)} : stored
 	if (!row?.proposal) return row
 	const {proposal, ...rest} = row
 	if (!Array.isArray(rest.steps) || !rest.steps.length) rest.steps = stepsOf(proposal)
@@ -114,7 +137,7 @@ export function createLedger({file}) {
 		return structuredClone(row)
 	}
 
-	async function recordQueue(proposal, factsRevision, {manual = false} = {}) {
+	async function recordQueue(proposal, factsRevision, {manual = false, resume = null} = {}) {
 		const steps = stepsOf(proposal)
 		const order = state.jobs.reduce((max, row) => Math.max(max, Number(row.queueOrder) || 0), 0) + 1
 		const row = {
@@ -126,6 +149,7 @@ export function createLedger({file}) {
 			queueOrder: order,
 			machineId: steps[0]?.machineId ?? proposal.machineId ?? null,
 			...(manual ? {manual: true} : {}),
+			...(resume ? {resume: resumeOf(resume)} : {}),
 		}
 		state.jobs.push(row)
 		await save()
@@ -137,6 +161,7 @@ export function createLedger({file}) {
 		if (!row) return null
 		if (!finished(row)) state.jobs = [...state.jobs.filter((other) => other !== row), row]
 		row.state = outcome
+		delete row.resume
 		state.jobs = pruned(state.jobs)
 		state.promises = state.promises.filter((promise) => promise.jobId !== id)
 		await save()
@@ -152,7 +177,10 @@ export function createLedger({file}) {
 		return settle(id, 'confirmed')
 	}
 
-	function release(id) {
+	function release(id, note) {
+		const row = job(id)
+		const text = shortNote(note)
+		if (row && text) row.note = text
 		return settle(id, 'released')
 	}
 
@@ -186,6 +214,7 @@ export function createLedger({file}) {
 		const row = job(id)
 		if (!row) return null
 		row.state = 'running'
+		delete row.resume
 		const step = row.steps?.[row.stepIndex] ?? row.steps?.[0]
 		for (const claim of step?.claims ?? []) {
 			state.promises.push({jobId: id, machineId: step.machineId, resource: claim.resource, amount: claim.amount})

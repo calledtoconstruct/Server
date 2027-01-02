@@ -3761,6 +3761,17 @@ export function createApps({dataDir, home = os.homedir(), webPort = 7780, run = 
 	}
 
 	async function install(input, ctx) {
+		if (!resourceGate || installTargetId(input?.target) !== null) return installNow(input, ctx, null)
+		const reserved = {job: await resourceGate.hold(await installNow(input, ctx, null)), taken: false}
+		try {
+			return await installNow(input, ctx, reserved)
+		} catch (error) {
+			if (reserved.job && !reserved.taken) await resourceGate.finish(reserved.job).catch(() => {})
+			throw error
+		}
+	}
+
+	async function installNow(input, ctx, reserved) {
 		const target = installTargetId(input?.target)
 		if (target === false) throw new RpcError('BAD_REQUEST', 'That computer can’t take this install.')
 		const id = String(input?.appId ?? '')
@@ -3817,10 +3828,11 @@ export function createApps({dataDir, home = os.homedir(), webPort = 7780, run = 
 			await forwardInstall(target, {apps: payload, grant: [...granted], home})
 			return true
 		}
+		const probing = Boolean(resourceGate) && !reserved
 		const held = new Map()
 		let handedOff = false
 		const hold = (appId) => {
-			if (!appId || held.has(appId) || busy.has(appId)) return
+			if (probing || !appId || held.has(appId) || busy.has(appId)) return
 			const token = {state: 'installing', progress: 0}
 			busy.set(appId, token)
 			held.set(appId, token)
@@ -3895,13 +3907,19 @@ export function createApps({dataDir, home = os.homedir(), webPort = 7780, run = 
 			let lanHost = ''
 			let resourceJob = null
 			try {
-			lanHost = wantLan ? await claimChosenLanName(id, retryLan && input?.lanName == null ? failedSelf.lanName : input?.lanName) : ''
+			const lanName = retryLan && input?.lanName == null ? failedSelf.lanName : input?.lanName
+			if (wantLan && probing) assertChosenLanName(id, lanName)
+			else lanHost = wantLan ? await claimChosenLanName(id, lanName) : ''
 			if (wantLan) await assertAppLanIdentity(id, plan.find((src) => src.id === id)?.name)
 			const missing = [...new Set([...needs.values()].flat())].filter((p) => !granted.has(p))
 			if (missing.length) throw new RpcError('PRECONDITION_FAILED', `Installing needs your permission: ${missing.map((p) => PERMISSIONS[p].label.toLowerCase()).join(', ')}.`)
-			if (resourceGate) {
+			if (probing) {
 				const imageBytes = await installImageBytes(plan)
-				resourceJob = await resourceGate.hold({operation: 'app.install', machineId: 'server', ...installProposal(plan, imageBytes)})
+				return {operation: 'app.install', machineId: 'server', ...installProposal(plan, imageBytes)}
+			}
+			if (reserved) {
+				resourceJob = reserved.job
+				reserved.taken = true
 			}
 			let cleared = false
 			for (const src of plan) {
@@ -4007,7 +4025,7 @@ export function createApps({dataDir, home = os.homedir(), webPort = 7780, run = 
 				throw error
 			}
 		}
-		return await lock(`install:${id}`, installLocked)
+		return await (probing ? installLocked() : lock(`install:${id}`, installLocked))
 		} catch (error) {
 			releaseHeld()
 			throw error

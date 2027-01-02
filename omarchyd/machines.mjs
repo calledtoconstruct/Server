@@ -1487,11 +1487,27 @@ function domainXml(m, kvm, uuid = '') {
 		await remoteCall(hostId, 'vm-backup-import', {guestId, backupId, disks: ['disk0']})
 		await remoteCall(hostId, 'vm-backup-delete', {backupId}).catch(() => {})
 	}
+	async function afterHold(proposal, work, extra = {}) {
+		const held = {job: await resourceGate.hold(proposal), taken: false, ...extra}
+		try {
+			return await work(held)
+		} catch (error) {
+			if (held.job && !held.taken) await resourceGate.finish(held.job).catch(() => {})
+			throw error
+		}
+	}
+
+	async function createHeld(nameKey, runCreate) {
+		const locked = (held) => (nameKey ? lock(`create:${nameKey}`, () => runCreate(held)) : runCreate(held))
+		if (!resourceGate) return locked(null)
+		return afterHold(await runCreate(null), locked)
+	}
+
 	async function createOnHost(input, ctx, hostId) {
 		assertOwner(ctx)
 		await ready
 		const nameKey = String(input.name ?? '').trim().toLowerCase()
-		const runCreate = async () => {
+		const runCreate = async (held) => {
 			let listed = []
 			try {
 				listed = await connector?.list?.()
@@ -1542,7 +1558,9 @@ function domainXml(m, kvm, uuid = '') {
 			let resourceJob = null
 			let useScratch = false
 			if (resourceGate) {
-				resourceJob = await resourceGate.hold(createProposal({img, diskSizeGb, memoryGb, cached: false, kind, machineId: hostId}))
+				if (!held) return createProposal({img, diskSizeGb, memoryGb, cached: false, kind, machineId: hostId})
+				resourceJob = held.job
+				held.taken = true
 				useScratch = jobUsesScratch(resourceJob)
 			} else {
 				const freeGb = Number(status.freeGb) || 0
@@ -1686,7 +1704,7 @@ function domainXml(m, kvm, uuid = '') {
 				throw error
 			}
 		}
-		return nameKey ? lock(`create:${nameKey}`, runCreate) : runCreate()
+		return createHeld(nameKey, runCreate)
 	}
 
 	async function create(input = {}, ctx) {
@@ -1698,7 +1716,7 @@ function domainXml(m, kvm, uuid = '') {
 		}
 		await ready
 		const nameKey = String(input.name ?? '').trim().toLowerCase()
-		const runCreate = async () => {
+		const runCreate = async (held) => {
 			const caps = await capabilities()
 			if (!caps.libvirtAvailable) throw new RpcError('PRECONDITION_FAILED', 'Virtual machines need libvirt and QEMU. Run the installer again to add them.')
 			if (!['amd64', 'arm64'].includes(caps.hostArchitecture)) throw new RpcError('PRECONDITION_FAILED', 'Machines need an x86-64 or ARM 64-bit server')
@@ -1741,8 +1759,12 @@ function domainXml(m, kvm, uuid = '') {
 			let resourceJob = null
 			let useScratch = false
 			if (resourceGate) {
-				const cached = img ? await access(imagePath(img)).then(() => true, () => false) : true
-				resourceJob = await resourceGate.hold(createProposal({img, diskSizeGb, memoryGb, cached, kind, machineId: 'server'}))
+				if (!held) {
+					const cached = img ? await access(imagePath(img)).then(() => true, () => false) : true
+					return createProposal({img, diskSizeGb, memoryGb, cached, kind, machineId: 'server'})
+				}
+				resourceJob = held.job
+				held.taken = true
 				useScratch = jobUsesScratch(resourceJob)
 			} else {
 				const fs = await statfs(base)
@@ -1900,7 +1922,7 @@ function domainXml(m, kvm, uuid = '') {
 				throw error
 			}
 		}
-		return nameKey ? lock(`create:${nameKey}`, runCreate) : runCreate()
+		return createHeld(nameKey, runCreate)
 	}
 
 	async function deleteInstallSeed(m) {
@@ -5165,12 +5187,18 @@ function domainXml(m, kvm, uuid = '') {
 		return false
 	}
 	async function restoreOrphaned(input = {}, ctx) {
+		if (!resourceGate) return restoreOrphanedNow(input, ctx, null)
+		const chosen = await restoreOrphanedNow(input, ctx, null)
+		return afterHold(await restoreProposal('server', chosen.id, chosen.host === 'system' ? 'server' : chosen.host), (held) => restoreOrphanedNow(input, ctx, held))
+	}
+	async function restoreOrphanedNow(input, ctx, held) {
 		await ready
 		if (!loaded) throw new RpcError('PRECONDITION_FAILED', 'machines.json is damaged and was left unchanged')
 		const sourceId = String(input.id ?? '')
 		if (!sourceId) throw new RpcError('BAD_REQUEST', 'Bad backup')
 		if (orphanRestoring.has(sourceId)) throw new RpcError('PRECONDITION_FAILED', 'Those backups are already being restored')
-		orphanRestoring.add(sourceId)
+		const probing = Boolean(resourceGate) && !held
+		if (!probing) orphanRestoring.add(sourceId)
 		try {
 			if (machines.some((row) => row.id === sourceId)) throw new RpcError('PRECONDITION_FAILED', 'That backup belongs to a machine that is still here')
 			const copies = (await scanGuestBackupCopies(sourceId)).sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0))
@@ -5186,11 +5214,13 @@ function domainXml(m, kvm, uuid = '') {
 				const offline = copies.some((row) => row.host && row.host !== 'server' && row.host !== 'system')
 				throw new RpcError('PRECONDITION_FAILED', offline ? 'The destination is off or not responding' : 'That backup doesn’t exist')
 			}
+			if (probing) return chosen
 			if (chosen.host !== 'server' && chosen.host !== 'system') {
 				if (!(await hostBackupPresent('server', chosen.id))) await relayStoredBackup(chosen.host, 'server', chosen.id)
 			}
 			if (chosen.host === 'system') await ensureSystemGuestCopy('vm', chosen.id, join(await backupsDir(), chosen.id))
-			const restored = await restoreFromHostCopy('server', chosen.id, {}, ctx)
+			if (held) held.taken = true
+			const restored = await restoreFromHostCopy('server', chosen.id, {}, ctx, held)
 			await waitRestoreDone(restored.id)
 			const left = await moveGuestCopies(sourceId, restored.id)
 			if (left) {
@@ -5200,7 +5230,7 @@ function domainXml(m, kvm, uuid = '') {
 			}
 			return restored
 		} finally {
-			orphanRestoring.delete(sourceId)
+			if (!probing) orphanRestoring.delete(sourceId)
 		}
 	}
 	async function deleteOrphaned(input = {}, ctx) {
@@ -6080,14 +6110,14 @@ function domainXml(m, kvm, uuid = '') {
 		const files = Array.isArray(listed?.files) ? listed.files : []
 		return files.filter((file) => String(file?.name ?? '').endsWith('.qcow2')).reduce((sum, file) => sum + (Number(file.size) || 0), 0)
 	}
-	async function restoreFromHostCopy(host, backupId, input, ctx) {
+	async function restoreProposal(host, backupId, sizedOn = host) {
+		const backupBytes = await backupBytesOf(sizedOn, backupId)
+		return {operation: 'vm.restore', machineId: host === 'server' ? 'server' : host, ...restoreClaims({backupBytes, hostCopy: host !== 'server'})}
+	}
+	async function restoreFromHostCopy(host, backupId, input, ctx, held = null) {
+		const resourceJob = held ? held.job : resourceGate ? await resourceGate.hold(await restoreProposal(host, backupId)) : null
 		const release = await holdCopyLock(backupId)
-		let resourceJob = null
 		try {
-			if (resourceGate) {
-				const backupBytes = await backupBytesOf(host, backupId)
-				resourceJob = await resourceGate.hold({operation: 'vm.restore', machineId: host === 'server' ? 'server' : host, ...restoreClaims({backupBytes, hostCopy: host !== 'server'})})
-			}
 			const restored = await restoreFromHostCopyNow(host, backupId, input, ctx)
 			void waitRestoreDone(restored.id).catch(() => {}).finally(() => {
 				release()
@@ -7096,14 +7126,27 @@ function domainXml(m, kvm, uuid = '') {
 		transferJobs = next || null
 	}
 	async function exchange(input = {}, ctx) {
+		if (!resourceGate) return exchangeNow(input, ctx, null)
+		const steps = await exchangeNow(input, ctx, null)
+		return afterHold({steps}, (held) => exchangeNow(input, ctx, held), {useScratch: steps.some((step) => step.machineId === 'scratch')})
+	}
+	async function exchangeNow(input, ctx, held) {
 		assertOwner(ctx)
 		if (!input?.firstId || input.firstId === input.secondId) throw new RpcError('BAD_REQUEST', 'Choose two different machines to exchange.')
 		const first = find(input?.firstId)
 		const second = find(input?.secondId)
 		if (hostOf(first) !== 'server' || hostOf(second) !== 'server') throw new RpcError('PRECONDITION_FAILED', 'A like-kind exchange runs on this server.')
 		if (isBusy(first.id) || isBusy(second.id)) throw new RpcError('CONFLICT', 'One of those machines is busy')
-		busy.set(first.id, {state: 'stopped', progress: 0})
-		busy.set(second.id, {state: 'stopped', progress: 0})
+		const probing = Boolean(resourceGate) && !held
+		const unmark = () => {
+			if (probing) return
+			busy.delete(first.id)
+			busy.delete(second.id)
+		}
+		if (!probing) {
+			busy.set(first.id, {state: 'stopped', progress: 0})
+			busy.set(second.id, {state: 'stopped', progress: 0})
+		}
 		try {
 		if ((await liveState(first)) !== 'stopped' || (await liveState(second)) !== 'stopped') throw new RpcError('PRECONDITION_FAILED', 'Shut down both machines first to exchange them.')
 		const disksOf = (machine) => (machine.layout?.disks ?? []).filter((disk) => disk.device === 'disk' && disk.file)
@@ -7127,32 +7170,33 @@ function domainXml(m, kvm, uuid = '') {
 		const free = fs.bavail * fs.bsize
 		const place = scratchPlace()
 		const pools = {server: diskPool('server'), scratch: scratchWithPool()?.pool || ''}
-		let built = likeKindClaims({
+		const claimsWith = (scratch, room) => likeKindClaims({
 			guestBytes: size,
 			firstBytes: firstTotal,
 			secondBytes: secondTotal,
 			scratchBytes: scratchHold,
 			firstHost: 'server',
 			secondHost: 'server',
-			scratch: Boolean(place),
+			scratch,
 			pools,
-			free: {server: free},
+			free: {server: room},
 		})
+		const kept = held ? held.useScratch : resourceGate?.adoptable?.()?.usesScratch
+		let built = kept === undefined ? claimsWith(Boolean(place), free) : kept ? claimsWith(true, 0) : claimsWith(false, Infinity)
 		if (built.refused) throw new RpcError('PRECONDITION_FAILED', built.reason)
-		if (resourceGate) {
+		if (probing && kept === undefined) {
 			const verdict = await resourceGate.preview({steps: built.steps})
 			if (verdict.verdict === 'reject' && place && !(built.steps ?? []).some((step) => step.machineId === 'scratch')) {
-				built = likeKindClaims({guestBytes: size, firstBytes: firstTotal, secondBytes: secondTotal, scratchBytes: scratchHold, firstHost: 'server', secondHost: 'server', scratch: true, pools, free: {server: 0}})
+				built = claimsWith(true, 0)
 				if (built.refused) throw new RpcError('PRECONDITION_FAILED', built.reason)
 			}
 		}
-		let resourceJob = null
+		if (probing) return built.steps
+		const resourceJob = held?.job ?? null
+		if (held) held.taken = true
 		let work = null
 		const verified = []
 		try {
-		if (resourceGate) {
-			resourceJob = await resourceGate.hold({steps: built.steps})
-		}
 		if ((await liveState(first)) !== 'stopped' || (await liveState(second)) !== 'stopped') {
 			throw new RpcError('PRECONDITION_FAILED', 'Shut down both machines first to exchange them.')
 		}
@@ -7216,13 +7260,11 @@ function domainXml(m, kvm, uuid = '') {
 			}
 			throw error
 		} finally {
-			busy.delete(first.id)
-			busy.delete(second.id)
+			unmark()
 			if (resourceJob) await resourceGate.finish(resourceJob).catch(() => {})
 		}
 		} catch (error) {
-			busy.delete(first.id)
-			busy.delete(second.id)
+			unmark()
 			throw error
 		}
 	}

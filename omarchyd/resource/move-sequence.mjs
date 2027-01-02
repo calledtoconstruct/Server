@@ -1,6 +1,6 @@
 import {RpcError} from '../rpc.mjs'
 import {withInternal} from './internal.mjs'
-import {chooseSequence} from './sequence.mjs'
+import {chooseSequence, recordedSequence} from './sequence.mjs'
 
 export function createMoveSequence({machines, containers, resource}) {
 	async function plansOf(input) {
@@ -16,13 +16,16 @@ export function createMoveSequence({machines, containers, resource}) {
 
 	async function chosenOf(input) {
 		const plans = await plansOf(input)
+		const held = resource.gate?.adoptable?.()
+		const recorded = held ? recordedSequence({moves: plans, steps: held.steps}) : null
+		if (recorded) return {plans, chosen: recorded}
 		const place = resource.scratch.get()
 		const chosen = await chooseSequence({
 			moves: plans,
 			scratchDefined: Boolean(place && place.kind && place.kind !== 'none'),
-			preview: (proposal) => resource.evaluate(proposal),
+			preview: (proposal) => (held ? resource.gate.preview({...proposal, adopt: false}) : resource.gate?.repeated?.() ? resource.gate.preview(proposal) : resource.evaluate(proposal)),
 		})
-		return {plans, chosen}
+		return {plans, chosen: held ? {...chosen, proposal: {...chosen.proposal, adopt: false}} : chosen}
 	}
 
 	async function preview(input = {}) {

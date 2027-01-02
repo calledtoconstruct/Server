@@ -235,8 +235,15 @@ export async function query<T>(path: string, input?: unknown, options?: RequestO
 
 export async function mutate<T = unknown>(path: string, input?: unknown, options?: RequestOptions): Promise<T> {
 	const body = await post<{data: T}>(`/api/rpc/${path}`, {input}, options, SLOW_RPC.has(path) ? SLOW_TIMEOUT_MS : DEFAULT_TIMEOUT_MS)
+	const answer = body.data as {queued?: unknown; jobId?: unknown; reasons?: unknown[]} | null
+	if (answer?.queued === true && typeof answer.jobId === 'string') {
+		const reason = answer.reasons?.[0]
+		throw new ApiError(typeof reason === 'string' && reason ? reason : 'This request is queued.', 'QUEUED', 202)
+	}
 	return body.data
 }
+
+export const isQueued = (error: unknown) => error instanceof ApiError && error.code === 'QUEUED'
 
 export type Bootstrap = {
 	touch: {version: string}

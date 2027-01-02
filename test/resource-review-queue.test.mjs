@@ -151,21 +151,33 @@ test('two exchanges cannot copy the same machines at once', async () => {
 	await writeFile(join(dataDir, 'machines', 'vms', 'aaaaaaaa', 'disk.qcow2'), 'first')
 	await writeFile(join(dataDir, 'machines', 'vms', 'bbbbbbbb', 'disk.qcow2'), 'second')
 	const wait = delayedGate()
+	let copying = null
+	let release
 	const machines = createMachines({
 		dataDir,
 		kvmDevice: join(root, 'kvm'),
 		resourceGate: wait.gate,
-		run: async (cmd) => (cmd === 'virsh' ? ' Id   Name   State\n------------------\n' : ''),
+		run: async (cmd) => {
+			if (cmd !== 'virsh') return ''
+			if (copying) await copying
+			return ' Id   Name   State\n------------------\n'
+		},
 	})
 	try {
 		await machines.ready
 		const first = machines.procedures['machines.exchange'].run({firstId: 'aaaaaaaa', secondId: 'bbbbbbbb'})
 		await wait.started
-		await assert.rejects(machines.procedures['machines.exchange'].run({firstId: 'aaaaaaaa', secondId: 'bbbbbbbb'}), /busy/)
+		copying = new Promise((resolve) => {
+			release = resolve
+		})
 		wait.release()
+		await new Promise((resolve) => setTimeout(resolve, 50))
+		await assert.rejects(machines.procedures['machines.exchange'].run({firstId: 'aaaaaaaa', secondId: 'bbbbbbbb'}), /busy/)
+		release()
 		await first
 	} finally {
 		wait.release()
+		release?.()
 		await rm(root, {recursive: true, force: true})
 	}
 })

@@ -3,6 +3,7 @@ import {useMutation, useQuery, useQueryClient} from '@tanstack/react-query'
 
 import {
 	ApiError,
+	isQueued,
 	mutate,
 	query,
 	type Bootstrap,
@@ -144,7 +145,7 @@ export function useAction() {
 		},
 		onError: (error: Error, _a, ctx) => {
 			rollbackOptimisticAppState(qc, ctx)
-			toast(error.message, true)
+			toast(error.message, !isQueued(error))
 		},
 		onSettled: (_, __, a) => {
 			const domain = a.path.split('.')[0]

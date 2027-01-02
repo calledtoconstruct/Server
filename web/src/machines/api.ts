@@ -1,6 +1,6 @@
 import {useMutation, useQuery, useQueryClient} from '@tanstack/react-query'
 
-import {mutate, query, type PortForward} from '../api'
+import {isQueued, mutate, query, type PortForward} from '../api'
 import {usePaceInterval} from '../data'
 import {useToast} from '../ui'
 import {fetchStats, statsQueryKey} from './statsQuery'
@@ -109,7 +109,7 @@ export function useMachineAction() {
 		onSuccess: (_, a) => {
 			if (a.done) toast(a.done)
 		},
-		onError: (error: Error) => toast(error.message, true),
+		onError: (error: Error) => toast(error.message, !isQueued(error)),
 		onSettled: () => {
 			for (const k of ['machines.list', 'machines.details', 'machines.backups', 'machines.node']) qc.invalidateQueries({queryKey: [k]})
 		},

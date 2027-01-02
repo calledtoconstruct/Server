@@ -2399,6 +2399,10 @@ WantedBy=graphical-session.target
 		}
 	}
 	if (!appOptions.run && !machineOptions.run) tinyLauncher.start()
+	void resource.requests.serve(procedures, (userId) => {
+		const user = accounts.getUser(userId)
+		return user ? {userId: user.userId, role: user.role} : null
+	})
 
 	const widgetMark = join(dataDir, '.top-bar-widget-added')
 	const widgetBin = join(home, '.local', 'bin', 'modc')
@@ -2410,6 +2414,7 @@ WantedBy=graphical-session.target
 	}, 20_000).unref?.()
 
 	return {url: `http://${host}:${server.address().port}`, accounts, apps, terminals, hyprland, close: () => {
+		resource.requests.close()
 		sampler.stop()
 		const saved = dayHistory.stop()
 		const launcherClosed = tinyLauncher.close()

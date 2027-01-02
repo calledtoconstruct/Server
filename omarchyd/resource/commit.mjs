@@ -1,4 +1,4 @@
-import {evaluate} from './evaluate.mjs'
+import {evaluate, queueReason} from './evaluate.mjs'
 
 export function createCommit({ledger, facts, buffers, start}) {
 	let chain = Promise.resolve()
@@ -8,17 +8,19 @@ export function createCommit({ledger, facts, buffers, start}) {
 		return run
 	}
 
-	async function commit(proposal, {onQueue, manual = false} = {}) {
-		return locked(() => commitNow(proposal, onQueue, manual))
+	async function commit(proposal, options = {}) {
+		return locked(() => commitNow(proposal, options))
 	}
 
-	async function commitNow(proposal, onQueue, manual) {
+	async function commitNow(proposal, {onQueue, manual = false, resume = null, duplicate}) {
 		const snap = typeof facts === 'function' ? await facts() : facts
 		const buf = typeof buffers === 'function' ? await buffers() : buffers
 		const verdict = evaluate(proposal, snap, ledger.unfinished(), buf)
+		const existing = duplicate?.()
+		if (existing) return {...verdict, verdict: 'queue', reasons: verdict.verdict === 'queue' ? verdict.reasons : [queueReason(ledger.unfinished())], jobId: existing}
 		if (verdict.verdict === 'reject') return {...verdict, jobId: null}
 		if (verdict.verdict === 'queue') {
-			const job = await ledger.recordQueue(proposal, verdict.factsRevision, {manual})
+			const job = await ledger.recordQueue(proposal, verdict.factsRevision, {manual, resume})
 			onQueue?.(job.id)
 			return {...verdict, jobId: job.id}
 		}

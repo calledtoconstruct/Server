@@ -1,6 +1,6 @@
 import {useMutation, useQuery, useQueryClient} from '@tanstack/react-query'
 
-import {mutate, query} from '../api'
+import {isQueued, mutate, query} from '../api'
 import {containerDownloadLabel} from '../fleet/machineManagerLogic'
 import {useToast} from '../ui'
 
@@ -106,7 +106,7 @@ export function useContainerAction() {
 	return useMutation({
 		mutationFn: (a: {path: string; input: unknown; done?: string}) => mutate(a.path, a.input),
 		onSuccess: (_r, a) => a.done && toast(a.done),
-		onError: (e: Error) => !/STOP_TIMED_OUT/.test(e.message) && toast(plain(e), true),
+		onError: (e: Error) => !/STOP_TIMED_OUT/.test(e.message) && toast(plain(e), !isQueued(e)),
 		onSettled: (_r, _e, a) => {
 			qc.invalidateQueries({queryKey: ['containers.list']})
 			if (/Template/.test(a.path) || a.path === 'containers.create') qc.invalidateQueries({queryKey: ['containers.templates']})

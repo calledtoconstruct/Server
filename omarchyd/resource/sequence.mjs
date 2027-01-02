@@ -1,3 +1,18 @@
+export function recordedSequence({moves, steps}) {
+	const fits = (want, at) => want?.length > 0 && want.every((step, index) => steps[at + index]?.operation === step.operation && steps[at + index]?.machineId === step.machineId)
+	const flags = []
+	let at = 0
+	for (const move of moves) {
+		const useScratch = fits(move.scratchSteps, at)
+		const chosen = useScratch ? move.scratchSteps : move.plainSteps
+		if (!fits(chosen, at)) return null
+		flags.push(useScratch)
+		at += chosen.length
+	}
+	if (at !== steps.length) return null
+	return {proposal: {steps}, flags, verdict: {verdict: 'approve', reasons: []}}
+}
+
 export async function chooseSequence({moves, scratchDefined, preview}) {
 	const flags = moves.map(() => false)
 	const proposalOf = () => ({

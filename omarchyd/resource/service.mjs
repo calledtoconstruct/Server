@@ -10,6 +10,7 @@ import {createFacts, readLocalFacts} from './facts.mjs'
 import {createGate} from './gate.mjs'
 import {createLedger} from './ledger.mjs'
 import {recoverLedger} from './recover.mjs'
+import {createRequests} from './requests.mjs'
 import {RpcError} from '../rpc.mjs'
 
 function diskFromMetrics(metrics) {
@@ -26,7 +27,7 @@ function memoryFromMetrics(metrics) {
 	return {capacity: total, free: Math.max(0, total - used)}
 }
 
-export async function createResourceService({dataDir, home, listAgents, unmountNas = () => unmountNasScratch(), runSmb}) {
+export async function createResourceService({dataDir, home, listAgents, unmountNas = () => unmountNasScratch(), runSmb, reconnectWaitMs}) {
 	const buffers = createBuffers({file: join(dataDir, 'resource-buffers.json')})
 	const scratch = createScratch({file: join(dataDir, 'resource-scratch.json'), secretsFile: join(dataDir, 'resource-scratch-secret.json'), unmountNas})
 	const ledger = createLedger({file: join(dataDir, 'resource-ledger.json')})
@@ -90,7 +91,10 @@ export async function createResourceService({dataDir, home, listAgents, unmountN
 		return facts.snapshot()
 	}
 	await recoverLedger({ledger, lookup: async () => ({found: false})})
+	const requests = createRequests({ledger, facts, scratch, reconnectWaitMs})
+	await requests.restore()
 	for (const job of ledger.unfinished().jobs) {
+		if (requests.has(job.id)) continue
 		if (job.state === 'queued' || job.state === 'running' || job.state === 'committed') await ledger.release(job.id)
 	}
 	const commit = createCommit({
@@ -106,7 +110,9 @@ export async function createResourceService({dataDir, home, listAgents, unmountN
 		ledger,
 		commit,
 		evaluateOnly: (proposal, ledgerSnap) => evaluate(proposal, facts.snapshot(), ledgerSnap ?? ledger.unfinished(), buffers.snapshot()),
+		requests,
 	})
+	requests.attach(gate)
 
 	async function evaluateProposal(proposal) {
 		await facts.scanAll()
@@ -151,6 +157,7 @@ export async function createResourceService({dataDir, home, listAgents, unmountN
 		facts,
 		ledger,
 		gate,
+		requests: {serve: requests.serve, close: requests.close},
 		evaluate: evaluateProposal,
 		commit,
 		procedures: {

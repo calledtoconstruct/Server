@@ -43,10 +43,11 @@ function recordingGate({reject = false, rejectPreview = false, onHold} = {}) {
 		},
 		hold: async () => {
 			if (seen.held.length > 3) throw new Error('held again and again')
-			seen.held.push(`job-${seen.held.length + 1}`)
+			const job = `job-${seen.held.length + 1}`
+			seen.held.push(job)
 			await onHold?.()
 			if (reject) throw new RpcError('PRECONDITION_FAILED', 'no room')
-			return seen.held.at(-1)
+			return job
 		},
 		finish: async (job) => {
 			seen.finished.push(job)
@@ -282,7 +283,7 @@ test('apps.install still asks the gate when plain input carries internal flags',
 	}
 })
 
-test('apps.install keeps its lock and finishes only its own job', async (t) => {
+test('apps.install installs once under its lock and finishes only its own jobs', async (t) => {
 	let release
 	const paused = new Promise((resolve) => {
 		release = resolve
@@ -293,13 +294,14 @@ test('apps.install keeps its lock and finishes only its own job', async (t) => {
 		const first = env.call({appId: 'sys', ...FORGED})
 		await until(() => seen.held.length === 1)
 		const second = env.call({appId: 'sys', ...FORGED})
-		await wait(100)
-		assert.deepEqual(seen.held, ['job-1'])
+		await until(() => seen.held.length === 2)
 		release()
-		assert.equal(await first, true)
-		await assert.rejects(second, /already installed/)
-		await until(() => seen.finished.length > 0)
-		assertGatedOnce(seen)
+		const results = await Promise.allSettled([first, second])
+		assert.deepEqual(results.filter((row) => row.status === 'fulfilled').map((row) => row.value), [true])
+		assert.match(results.find((row) => row.status === 'rejected').reason.message, /already installed/)
+		await until(() => seen.finished.length === 2)
+		assert.deepEqual(seen.held, ['job-1', 'job-2'])
+		assert.deepEqual(seen.finished.sort(), ['job-1', 'job-2'])
 	} finally {
 		release()
 		env.apps.close()

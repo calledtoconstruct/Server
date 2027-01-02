@@ -1,7 +1,12 @@
 import {RpcError} from '../rpc.mjs'
-import {holdsQueue} from './evaluate.mjs'
+import {holdsQueue, queueReason} from './evaluate.mjs'
 
-export function createGate({facts, ledger, commit, evaluateOnly}) {
+function operationOf(proposal) {
+	const steps = proposal?.steps ?? [proposal]
+	return steps.find((step) => step && step.machineId !== 'scratch' && !String(step.operation ?? '').startsWith('scratch.'))?.operation
+}
+
+export function createGate({facts, ledger, commit, evaluateOnly, requests = null}) {
 	const waiters = new Map()
 
 	function proposalOf(input) {
@@ -28,17 +33,17 @@ export function createGate({facts, ledger, commit, evaluateOnly}) {
 		return (proposal?.steps ?? [proposal]).some((step) => step?.machineId === 'scratch')
 	}
 
-	async function choose(input) {
+	async function choose(input, ledgerSnap) {
 		const plainInput = {...input}
 		delete plainInput.scratchProposal
 		const plain = await scanProposal(plainInput)
 		if (!input?.scratchProposal) {
-			return {proposal: plain, verdict: evaluateOnly(plain), useScratch: proposalUsesScratch(plain)}
+			return {proposal: plain, verdict: evaluateOnly(plain, ledgerSnap), useScratch: proposalUsesScratch(plain)}
 		}
-		const first = evaluateOnly(plain)
+		const first = evaluateOnly(plain, ledgerSnap)
 		if (first.verdict !== 'reject') return {proposal: plain, verdict: first, useScratch: false}
 		const scratch = await scanProposal(input.scratchProposal)
-		const second = evaluateOnly(scratch)
+		const second = evaluateOnly(scratch, ledgerSnap)
 		if (second.verdict !== 'reject') return {proposal: scratch, verdict: second, useScratch: true}
 		return {proposal: plain, verdict: first, useScratch: false}
 	}
@@ -56,12 +61,57 @@ export function createGate({facts, ledger, commit, evaluateOnly}) {
 		}
 	}
 
+	function sameOperation(job, input) {
+		if (input.adopt === false) return false
+		const wanted = operationOf(job)
+		return [input, input.scratchProposal].some((offer) => offer && !offer.missing && operationOf(proposalOf(offer)) === wanted)
+	}
+
+	function adoptable() {
+		const turn = requests?.pending()
+		const job = turn ? ledger.job(turn.id) : null
+		return job ? {id: job.id, steps: structuredClone(job.steps ?? []), usesScratch: proposalUsesScratch(job)} : null
+	}
+
+	const repeated = () => Boolean(requests?.repeated())
+
 	async function preview(input) {
-		const chosen = await choose(input)
+		const turn = requests?.pending()
+		const job = turn ? ledger.job(turn.id) : null
+		if (job && sameOperation(job, input)) {
+			return {verdict: 'approve', reasons: [], factsRevision: facts.revision?.() ?? job.factsRevision, steps: structuredClone(job.steps ?? []), usesScratch: proposalUsesScratch(job)}
+		}
+		const existing = requests?.repeated()
+		if (existing) {
+			const row = ledger.job(existing)
+			return {verdict: 'queue', reasons: [queueReason(ledger.unfinished())], factsRevision: facts.revision?.() ?? row.factsRevision, steps: structuredClone(row.steps ?? []), usesScratch: proposalUsesScratch(row)}
+		}
+		let others
+		if (job) {
+			const snap = ledger.unfinished()
+			others = {promises: snap.promises.filter((row) => row.jobId !== job.id), jobs: snap.jobs.filter((row) => row.id !== job.id)}
+		}
+		const chosen = await choose(input, others)
 		return {...chosen.verdict, steps: chosen.proposal.steps ?? [chosen.proposal], usesScratch: chosen.useScratch}
 	}
 
 	async function hold(input) {
+		const replay = requests?.pending()
+		if (!replay) return holdNow(input)
+		replay.pending = false
+		const job = ledger.job(replay.id)
+		if (job && sameOperation(job, input)) return job.id
+		await ledger.release(replay.id, 'This request needed different resources when its turn came, so it was checked again.')
+		try {
+			return await holdNow(input)
+		} catch (error) {
+			await drain()
+			throw error
+		}
+	}
+
+	async function holdNow(input) {
+		const request = requests?.current()
 		const chosen = await choose(input)
 		const proposal = chosen.proposal
 		let turn = null
@@ -71,9 +121,10 @@ export function createGate({facts, ledger, commit, evaluateOnly}) {
 			})
 			turn.catch(() => {})
 		}
-		const result = await commit(proposal, {onQueue})
+		const result = await commit(proposal, request ? requests.queueing(request) : {onQueue})
 		if (result.verdict === 'reject') throw new RpcError('PRECONDITION_FAILED', result.reasons.join(' '))
 		if (result.verdict === 'queue') {
+			if (request) throw requests.queued(result)
 			if (!turn) onQueue(result.jobId)
 			await turn
 		}
@@ -107,6 +158,7 @@ export function createGate({facts, ledger, commit, evaluateOnly}) {
 			try {
 				released = await ledger.release(jobId)
 			} finally {
+				requests?.forget(jobId)
 				const waiter = waiters.get(jobId)
 				if (waiter) {
 					waiters.delete(jobId)
@@ -126,9 +178,22 @@ export function createGate({facts, ledger, commit, evaluateOnly}) {
 		while (!ledger.running()) {
 			const next = ledger.nextQueued()
 			if (!next) return
+			const resumable = requests?.has(next.id) === true
+			if (resumable && !requests.serving()) return
 			await facts.scanAll()
+			if (resumable && requests.defers(next)) return
 			const verdict = evaluateOnly({steps: next.steps}, advanceLedger())
 			const waiter = waiters.get(next.id)
+			if (resumable && verdict.verdict !== 'approve') {
+				requests.forget(next.id)
+				await ledger.release(next.id, verdict.reasons.join(' '))
+				continue
+			}
+			if (resumable) {
+				await ledger.markRunning(next.id)
+				requests.start(next.id)
+				return
+			}
 			if (verdict.verdict !== 'approve') {
 				await ledger.release(next.id)
 				if (waiter) {
@@ -148,5 +213,5 @@ export function createGate({facts, ledger, commit, evaluateOnly}) {
 		}
 	}
 
-	return {preview, hold, finish, unresolve, release, drain, usesScratch}
+	return {preview, hold, finish, unresolve, release, drain, usesScratch, adoptable, repeated}
 }
