@@ -19,6 +19,7 @@ import {parseStoreAuth, redactStoreSecrets, storeAuthFromRecord, storeDownloadEr
 import {createKeyedLock} from './locks.mjs'
 import {RpcError, handleRpc, sendError} from './rpc.mjs'
 import {installClaims} from './resource/claims.mjs'
+import {internalOf, withInternal} from './resource/internal.mjs'
 import {SYSTEM_PERMISSIONS} from './system-apps.mjs'
 import {appSessionCookie, deploymentHttps} from './cookies.mjs'
 import {dualProtocolServer, tlsContext, wantsUpgrade} from './tls.mjs'
@@ -3899,9 +3900,9 @@ export function createApps({dataDir, home = os.homedir(), webPort = 7780, run = 
 			if (wantLan) await assertAppLanIdentity(id, plan.find((src) => src.id === id)?.name)
 			const missing = [...new Set([...needs.values()].flat())].filter((p) => !granted.has(p))
 			if (missing.length) throw new RpcError('PRECONDITION_FAILED', `Installing needs your permission: ${missing.map((p) => PERMISSIONS[p].label.toLowerCase()).join(', ')}.`)
-			if (resourceGate && !input?.resourceResume) {
+			if (resourceGate && !internalOf(input).resourceResume) {
 				const imageBytes = await installImageBytes(plan)
-				resourceJob = await resourceGate.hold({operation: 'app.install', machineId: 'server', ...installProposal(plan, imageBytes)}, () => install({...input, resourceResume: true}, ctx))
+				resourceJob = await resourceGate.hold({operation: 'app.install', machineId: 'server', ...installProposal(plan, imageBytes)}, () => install(withInternal(input, {resourceResume: true}), ctx))
 			}
 			let cleared = false
 			for (const src of plan) {
@@ -3996,7 +3997,7 @@ export function createApps({dataDir, home = os.homedir(), webPort = 7780, run = 
 				}
 			})()
 			if (resourceJob) work.finally(() => resourceGate.finish(resourceJob).catch(() => {}))
-			if (input?.resourceResume) await work
+			if (internalOf(input).resourceResume) await work
 			return true
 			} catch (error) {
 				releaseLanName(id, lanHost)
@@ -4008,7 +4009,7 @@ export function createApps({dataDir, home = os.homedir(), webPort = 7780, run = 
 				throw error
 			}
 		}
-		if (input?.resourceResume) return installLocked()
+		if (internalOf(input).resourceResume) return installLocked()
 		return await lock(`install:${id}`, installLocked)
 		} catch (error) {
 			releaseHeld()

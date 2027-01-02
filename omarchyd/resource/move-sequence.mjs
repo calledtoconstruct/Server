@@ -1,4 +1,5 @@
 import {RpcError} from '../rpc.mjs'
+import {withInternal} from './internal.mjs'
 import {chooseSequence} from './sequence.mjs'
 
 export function createMoveSequence({machines, containers, resource}) {
@@ -39,25 +40,20 @@ export function createMoveSequence({machines, containers, resource}) {
 				const plan = plans[index]
 				const stepCount = (chosen.flags[index] ? plan.scratchSteps : plan.plainSteps).length
 				const waitCtx = {auth: ctx?.auth}
+				const internal = {resourceResume: true, resourceSequence: true, useScratch: chosen.flags[index]}
 				if (plan.kind === 'container') {
-					await containers.procedures['containers.move'].run({
+					await containers.procedures['containers.move'].run(withInternal({
 						name: plan.name,
 						hostId: plan.hostId,
 						toHostId: plan.toHostId,
 						mode: plan.mode,
-						resourceResume: true,
-						resourceSequence: true,
-						useScratch: chosen.flags[index],
-					}, waitCtx)
+					}, internal), waitCtx)
 				} else {
-					await machines.procedures['machines.move'].run({
+					await machines.procedures['machines.move'].run(withInternal({
 						id: plan.id,
 						hostId: plan.hostId,
 						mode: plan.mode,
-						resourceResume: true,
-						resourceSequence: true,
-						useScratch: chosen.flags[index],
-					}, waitCtx)
+					}, internal), waitCtx)
 				}
 				done.push(plan)
 				for (let step = 0; step < stepCount; step++) {

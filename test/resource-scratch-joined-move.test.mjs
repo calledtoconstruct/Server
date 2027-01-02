@@ -5,6 +5,7 @@ import {join} from 'node:path'
 import {test} from 'node:test'
 
 import {createMachines} from '../omarchyd/machines.mjs'
+import {withInternal} from '../omarchyd/resource/internal.mjs'
 
 const DEST = 'def456def456'
 const SOURCE = 'abc123abc123'
@@ -132,7 +133,7 @@ async function harness({hostId = 'server', running = false, failDelete = false, 
 test('a live joined-scratch move reads the paused disk with a shared lock', async () => {
 	const env = await harness({running: true, lockInfo: true})
 	try {
-		const result = await env.machines.procedures['machines.move'].run({id: 'abcd1234', hostId: DEST, mode: 'live', useScratch: true})
+		const result = await env.machines.procedures['machines.move'].run(withInternal({id: 'abcd1234', hostId: DEST, mode: 'live'}, {useScratch: true}))
 		assert.deepEqual(result, {id: 'abcd1234', hostId: DEST})
 		assert.equal(env.infos.some((args) => args.includes('-U')), true)
 	} finally {
@@ -143,7 +144,7 @@ test('a live joined-scratch move reads the paused disk with a shared lock', asyn
 test('a joined-scratch move lets the disk conversion run for six hours', async () => {
 	const env = await harness()
 	try {
-		await env.machines.procedures['machines.move'].run({id: 'abcd1234', hostId: DEST, mode: 'offline', useScratch: true})
+		await env.machines.procedures['machines.move'].run(withInternal({id: 'abcd1234', hostId: DEST, mode: 'offline'}, {useScratch: true}))
 		const convert = env.calls.find((call) => call.name === 'scratch-convert')
 		assert.equal(convert.timeout >= 6 * 60 * 60_000, true)
 		assert.deepEqual([...new Set(env.calls.filter((call) => call.name.startsWith('scratch-')).map((call) => call.args.guest))], ['vms'])
@@ -166,7 +167,7 @@ test('a joined server move claims the original disk and the converted copy', asy
 test('a move keeps going when the source backup cannot be deleted', async () => {
 	const env = await harness({hostId: SOURCE, failDelete: true})
 	try {
-		const result = await env.machines.procedures['machines.move'].run({id: 'abcd1234', hostId: DEST, mode: 'offline', useScratch: true})
+		const result = await env.machines.procedures['machines.move'].run(withInternal({id: 'abcd1234', hostId: DEST, mode: 'offline'}, {useScratch: true}))
 		assert.deepEqual(result, {id: 'abcd1234', hostId: DEST})
 		const saved = JSON.parse(await readFile(join(env.root, 'data', 'machines', 'machines.json'), 'utf8'))
 		assert.equal(saved.machines.find((row) => row.id === 'abcd1234').hostId, DEST)

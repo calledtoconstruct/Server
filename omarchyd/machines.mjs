@@ -23,6 +23,7 @@ import {pointerLayoutCommand, pointerSpans} from './pointerLayout.mjs'
 import {remoteGuestAgentRun} from './remote-guest-agent.mjs'
 import {RpcError} from './rpc.mjs'
 import {backupClaims, createWorkClaims, likeKindClaims, moveClaims, moveWorkClaims, resizeClaims, restoreClaims, startClaims, vmCreateClaims} from './resource/claims.mjs'
+import {internalOf, withInternal} from './resource/internal.mjs'
 import {copyAcross, deleteScratchFile, openScratchWork} from './resource/scratch-files.mjs'
 import {inspectDiskImage} from './machine-disk-image.mjs'
 import {createDiskPlaces, SYSTEM_PLACE} from './disk-places.mjs'
@@ -1540,8 +1541,8 @@ function domainXml(m, kvm, uuid = '') {
 			const encryptionPassword = diskEncryptionRequired(img, kind) ? requireDiskEncryptionPassword(input) : ''
 			let resourceJob = null
 			let useScratch = false
-			if (resourceGate && !input.resourceResume) {
-				resourceJob = await resourceGate.hold(createProposal({img, diskSizeGb, memoryGb, cached: false, kind, machineId: hostId}), () => createOnHost({...input, resourceResume: true}, ctx, hostId))
+			if (resourceGate && !internalOf(input).resourceResume) {
+				resourceJob = await resourceGate.hold(createProposal({img, diskSizeGb, memoryGb, cached: false, kind, machineId: hostId}), () => createOnHost(withInternal(input, {resourceResume: true}), ctx, hostId))
 				useScratch = jobUsesScratch(resourceJob)
 			} else if (!resourceGate) {
 				const freeGb = Number(status.freeGb) || 0
@@ -1739,9 +1740,9 @@ function domainXml(m, kvm, uuid = '') {
 			const needGb = img ? ((Number(img.sizeMb) || 1024) * 3) / 1024 + 2 : 4
 			let resourceJob = null
 			let useScratch = false
-			if (resourceGate && !input.resourceResume) {
+			if (resourceGate && !internalOf(input).resourceResume) {
 				const cached = img ? await access(imagePath(img)).then(() => true, () => false) : true
-				resourceJob = await resourceGate.hold(createProposal({img, diskSizeGb, memoryGb, cached, kind, machineId: 'server'}), () => create({...input, resourceResume: true}, ctx))
+				resourceJob = await resourceGate.hold(createProposal({img, diskSizeGb, memoryGb, cached, kind, machineId: 'server'}), () => create(withInternal(input, {resourceResume: true}), ctx))
 				useScratch = jobUsesScratch(resourceJob)
 			} else if (!resourceGate) {
 				const fs = await statfs(base)
@@ -2327,10 +2328,10 @@ function domainXml(m, kvm, uuid = '') {
 	const lifecycle = (verb, pending) => async (input, ctx) => {
 		await ready
 		const m = find(input?.id)
-		if (pending === 'starting' && resourceGate && !input?.resourceResume) {
-			const job = await resourceGate.hold({operation: 'vm.start', machineId: hostOf(m), ...startClaims({memoryMb: m.memoryMb})}, () => lifecycle(verb, pending)({...input, resourceResume: true}, ctx))
+		if (pending === 'starting' && resourceGate && !internalOf(input).resourceResume) {
+			const job = await resourceGate.hold({operation: 'vm.start', machineId: hostOf(m), ...startClaims({memoryMb: m.memoryMb})}, () => lifecycle(verb, pending)(withInternal(input, {resourceResume: true}), ctx))
 			try {
-				const started = await lifecycle(verb, pending)({...input, resourceResume: true}, ctx)
+				const started = await lifecycle(verb, pending)(withInternal(input, {resourceResume: true}), ctx)
 				await resourceGate.finish(job)
 				return started
 			} catch (error) {
@@ -3762,8 +3763,8 @@ function domainXml(m, kvm, uuid = '') {
 		if (!Number.isInteger(sizeGb) || sizeGb > 4096) throw new RpcError('BAD_REQUEST', 'Disk size must be a whole number of GB, up to 4096')
 		if (sizeGb <= current) throw new RpcError('BAD_REQUEST', `Disks can only grow: enter more than ${current} GB`)
 		let resourceJob = null
-		if (resourceGate && !input.resourceResume) {
-			resourceJob = await resourceGate.hold({operation: 'vm.resize', machineId: hostOf(m), ...resizeClaims({currentGb: current, nextGb: sizeGb})}, () => resizeDisk({...input, resourceResume: true}, ctx))
+		if (resourceGate && !internalOf(input).resourceResume) {
+			resourceJob = await resourceGate.hold({operation: 'vm.resize', machineId: hostOf(m), ...resizeClaims({currentGb: current, nextGb: sizeGb})}, () => resizeDisk(withInternal(input, {resourceResume: true}), ctx))
 		}
 		if (remote) {
 			const inspect = readJson(await remoteCall(hostOf(m), 'vm-inspect', {guestId: m.id}), {})
@@ -4098,8 +4099,8 @@ function domainXml(m, kvm, uuid = '') {
 		}, 0)
 		const required = running ? need * 2 : need
 		let resourceJob = null
-		if (resourceGate && !input.resourceResume) {
-			resourceJob = await resourceGate.hold({operation: 'vm.backup', machineId: hostOf(m), ...backupClaims({usedBytes: need * 1024 ** 3, running})}, () => backupOnHost(m, {...input, resourceResume: true}, ctx))
+		if (resourceGate && !internalOf(input).resourceResume) {
+			resourceJob = await resourceGate.hold({operation: 'vm.backup', machineId: hostOf(m), ...backupClaims({usedBytes: need * 1024 ** 3, running})}, () => backupOnHost(m, withInternal(input, {resourceResume: true}), ctx))
 		} else if (!resourceGate) {
 			const free = await remoteFreeGb(m)
 			if (free != null && free < required + 1) throw new RpcError('PRECONDITION_FAILED', `Not enough free space for the backup (about ${Math.ceil(required)} GB)`)
@@ -4107,7 +4108,7 @@ function domainXml(m, kvm, uuid = '') {
 		const runningNow = await domainOpen(m)
 		if (runningNow !== running) {
 			if (resourceJob) await resourceGate.finish(resourceJob).catch(() => {})
-			return backupOnHost(m, {...input, resourceResume: false}, ctx)
+			return backupOnHost(m, withInternal(input, {resourceResume: false}), ctx)
 		}
 		let handedOff = false
 		try {
@@ -5616,8 +5617,8 @@ function domainXml(m, kvm, uuid = '') {
 		const running = await domainOpen(m)
 		const required = running ? need * 2 : need
 		let resourceJob = null
-		if (resourceGate && !input.resourceResume) {
-			resourceJob = await resourceGate.hold({operation: 'vm.backup', machineId: 'server', ...backupClaims({usedBytes: need * 1024 ** 3, running})}, () => backup({...input, resourceResume: true}, ctx))
+		if (resourceGate && !internalOf(input).resourceResume) {
+			resourceJob = await resourceGate.hold({operation: 'vm.backup', machineId: 'server', ...backupClaims({usedBytes: need * 1024 ** 3, running})}, () => backup(withInternal(input, {resourceResume: true}), ctx))
 		} else if (!resourceGate) {
 			const fs = await statfs(dir)
 			if ((fs.bavail * fs.bsize) / 1024 ** 3 < required + 1) throw new RpcError('PRECONDITION_FAILED', `Not enough free space for the backup (about ${Math.ceil(required)} GB)`)
@@ -5625,7 +5626,7 @@ function domainXml(m, kvm, uuid = '') {
 		const runningNow = await domainOpen(m)
 		if (runningNow !== running) {
 			if (resourceJob) await resourceGate.finish(resourceJob).catch(() => {})
-			return backup({...input, resourceResume: false}, ctx)
+			return backup(withInternal(input, {resourceResume: false}), ctx)
 		}
 		let handedOff = false
 		try {
@@ -6080,9 +6081,9 @@ function domainXml(m, kvm, uuid = '') {
 		const release = await holdCopyLock(backupId)
 		let resourceJob = null
 		try {
-			if (resourceGate && !input?.resourceResume) {
+			if (resourceGate && !internalOf(input).resourceResume) {
 				const backupBytes = await backupBytesOf(host, backupId)
-				resourceJob = await resourceGate.hold({operation: 'vm.restore', machineId: host === 'server' ? 'server' : host, ...restoreClaims({backupBytes, hostCopy: host !== 'server'})}, () => restoreFromHostCopy(host, backupId, {...input, resourceResume: true}, ctx))
+				resourceJob = await resourceGate.hold({operation: 'vm.restore', machineId: host === 'server' ? 'server' : host, ...restoreClaims({backupBytes, hostCopy: host !== 'server'})}, () => restoreFromHostCopy(host, backupId, withInternal(input, {resourceResume: true}), ctx))
 			}
 			const restored = await restoreFromHostCopyNow(host, backupId, input, ctx)
 			void waitRestoreDone(restored.id).catch(() => {}).finally(() => {
@@ -6746,7 +6747,7 @@ function domainXml(m, kvm, uuid = '') {
 			freeBytes: destInfo.freeBytes,
 			liveCapable,
 		})
-		if (resourceGate && !input?.resourceSequence) {
+		if (resourceGate && !internalOf(input).resourceSequence) {
 			const verdict = await resourceGate.preview(moveProposal(m, dest))
 			if (verdict.verdict === 'reject') preview.offline = {ok: false, warnings: [verdict.reasons.join(' ')]}
 		}
@@ -7146,8 +7147,8 @@ function domainXml(m, kvm, uuid = '') {
 		let work = null
 		const verified = []
 		try {
-		if (resourceGate && !input.resourceResume) {
-			resourceJob = await resourceGate.hold({steps: built.steps}, () => exchange({...input, resourceResume: true}, ctx))
+		if (resourceGate && !internalOf(input).resourceResume) {
+			resourceJob = await resourceGate.hold({steps: built.steps}, () => exchange(withInternal(input, {resourceResume: true}), ctx))
 		}
 		if ((await liveState(first)) !== 'stopped' || (await liveState(second)) !== 'stopped') {
 			throw new RpcError('PRECONDITION_FAILED', 'Shut down both machines first to exchange them.')
@@ -7230,24 +7231,26 @@ function domainXml(m, kvm, uuid = '') {
 		if (mode !== 'offline' && mode !== 'live') throw new RpcError('BAD_REQUEST', 'Choose Offline or Live')
 		const dest = String(input.hostId ?? '').trim()
 		const choice = input?.choice
-		const preview = await movePreview({id: m.id, hostId: dest, mode, choice, destinations: input?.destinations, resourceSequence: input.resourceSequence}, ctx)
+		const internal = internalOf(input)
+		const preview = await movePreview(withInternal({id: m.id, hostId: dest, mode, choice, destinations: input?.destinations}, {resourceSequence: internal.resourceSequence}), ctx)
 		if ((choice === 'start' || choice === 'copy' || choice === 'relocate') && preview.lent?.length && preview.storage?.ready !== true) {
 			const reason = preview.storage?.rows?.find((row) => row.reason)?.reason
 			throw new RpcError('PRECONDITION_FAILED', reason || 'The new computer isn’t ready for that yet.')
 		}
 		if (mode === 'live' && !preview.live.ok) throw new RpcError('PRECONDITION_FAILED', preview.live.reason || 'That computer can’t take this machine while it is running')
 		if (mode === 'offline' && !preview.offline.ok) throw new RpcError('PRECONDITION_FAILED', preview.offline.warnings[0] || 'That computer can’t take this machine')
-		if (resourceGate && !input.resourceResume && !input.resourceSequence) {
-			input.resourceJob = await resourceGate.hold(moveProposal(m, dest), () => move({...input, resourceResume: true}, ctx))
+		let resourceJob = internal.resourceJob
+		if (resourceGate && !internal.resourceResume && !internal.resourceSequence) {
+			resourceJob = await resourceGate.hold(moveProposal(m, dest), () => move(withInternal(input, {resourceResume: true}), ctx))
 		}
 		try {
-		await rememberMoveScratch(`move-${m.id}`, input.useScratch === true || jobUsesScratch(input.resourceJob))
+		await rememberMoveScratch(`move-${m.id}`, internal.useScratch === true || jobUsesScratch(resourceJob))
 		writable(m)
 		if (isBusy(m.id)) throw new RpcError('CONFLICT', `${m.name} is busy`)
 		if (mode === 'offline') await requireStopped(m, 'move it')
 		if (mode === 'live') await takeFromShutdownWait(m, false, 'it’s being moved to another computer')
 		} catch (error) {
-			if (input.resourceJob) await resourceGate.finish(input.resourceJob).catch(() => {})
+			if (resourceJob) await resourceGate.finish(resourceJob).catch(() => {})
 			throw error
 		}
 		const source = hostOf(m)
@@ -7442,7 +7445,7 @@ function domainXml(m, kvm, uuid = '') {
 			}
 			busy.delete(m.id)
 			await save().catch(() => {})
-			if (input.resourceJob) await resourceGate.finish(input.resourceJob).catch(() => {})
+			if (resourceJob) await resourceGate.finish(resourceJob).catch(() => {})
 		}
 		})()
 		work.catch((error) => gate.fail(error))
