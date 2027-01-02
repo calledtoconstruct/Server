@@ -5,6 +5,7 @@ import {logout, query} from '../api'
 import {DesktopKeyboard} from '../DesktopKeyboard'
 import {PollPaceControl} from '../PollPaceControl'
 import {ResourceBuffers} from '../ResourceBuffers'
+import {ResourceJobs} from '../ResourceJobs'
 import {ResourceScratch} from '../ResourceScratch'
 import {connectSummary, useConnectStatus} from './Connect'
 import {useSave} from './formSheet'
@@ -114,6 +115,7 @@ export function ServerSettings({onSignedOut, openPage}: {onSignedOut: () => void
 				<Fold id="settings-scratch" icon="disk" color="var(--teal)" label="Scratch" sub="Temporary working files">
 					<ResourceScratch />
 				</Fold>
+				<ResourceJobs />
 				<Fold id="settings-tabs" icon="list" color="var(--mauve)" label="Machine tab order">
 					<MachineTabOrder />
 				</Fold>

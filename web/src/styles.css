@@ -14302,6 +14302,7 @@ button.hw-card {
 }
 
 .fold + .fold { margin-top: 12px; }
+.fold + section + .fold { margin-top: 20px; }
 .fold-body { margin-top: 4px; }
 .fold-row .fold-chevron { display: inline-flex; color: var(--muted, #8e8e93); margin-left: 6px; }
 .fold-section .fold-body > section:first-child .section-head,

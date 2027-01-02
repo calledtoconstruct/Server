@@ -17,6 +17,7 @@ import {orderDialList, powerLine} from '../fleet/dayLine'
 import {swapLine} from '../fleet/dayLine'
 import {gpuGaugeItems, gpuReported} from '../gauges'
 import {UpdateReadyNote} from '../fleet/UpdateReady'
+import {ResourceJobs} from '../ResourceJobs'
 import {Dashboard} from '../home/Dashboard'
 import {PlaceMap} from '../home/PlaceMap'
 import type {LinkSpeeds} from '../home/adminSave'
@@ -639,6 +640,7 @@ export function Home({onOpenApp, go}: {onOpenApp: (app: UserApp) => void; go: (t
 				</p>
 			</header>
 
+			<ResourceJobs />
 			{isOwner(user.data) ? <UpdateReadyNote onOpen={openServerPage} /> : null}
 			<div className="home-meters">
 				<Dashboard now={now} overTime={overTime} activity={activity} places={placeCards} pins={pins} readings={readings} />
