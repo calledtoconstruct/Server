@@ -24,7 +24,7 @@ import {remoteGuestAgentRun} from './remote-guest-agent.mjs'
 import {RpcError} from './rpc.mjs'
 import {backupClaims, claimAt, createWorkClaims, diskClaims, likeKindClaims, moveClaims, moveWorkClaims, resizeClaims, restoreClaims, startClaims, vmCreateClaims} from './resource/claims.mjs'
 import {internalOf, withInternal} from './resource/internal.mjs'
-import {copyAcross, deleteScratchFile, openScratchWork} from './resource/scratch-files.mjs'
+import {copyAcross, downloadSize, openScratchWork, pullStreamToFile, relayStream, scratchSha256, writeScratchStream} from './resource/scratch-files.mjs'
 import {inspectDiskImage} from './machine-disk-image.mjs'
 import {createDiskPlaces, SYSTEM_PLACE} from './disk-places.mjs'
 import {hostdevXml, listHostUsb, parseUsbLive} from './usb.mjs'
@@ -533,22 +533,6 @@ export function createMachines({dataDir, catalogUrl = CATALOG_URL, fetchImpl = f
 	function jobUsesScratch(jobId) {
 		return Boolean(jobId && resourceGate?.usesScratch?.(jobId))
 	}
-	async function clearRemoteScratch(name) {
-		const place = scratchPlace()
-		if (!place || place.kind === 'server' || !name) return
-		if (place.kind === 'joined') {
-			await scratchWork().then((work) => work?.remove(name)).catch(() => {})
-			return
-		}
-		await deleteScratchFile({
-			place,
-			password: resourceScratchSecret?.() ?? '',
-			name,
-			dataDir,
-			mountNas: mountScratchNas,
-			run,
-		}).catch(() => {})
-	}
 	function ensureImage(img, onProgress = () => {}, {scratch = false} = {}) {
 		const pinned = img.sha256?.toLowerCase() ?? null
 		const downloadKey = `${img.id}\0${scratch ? 'scratch' : 'local'}`
@@ -624,27 +608,24 @@ export function createMachines({dataDir, catalogUrl = CATALOG_URL, fetchImpl = f
 			let got = 0
 			const part = `${downloadTarget}.part`
 			const body = Readable.fromWeb(res.body)
-			body.on('data', (chunk) => {
+			const count = (chunk) => {
 				hash.update(chunk)
 				got += chunk.length
 				if (total) {
 					entry.progress = Math.min(99, Math.floor((got / total) * 100))
 					for (const listener of entry.listeners) listener(entry.progress)
 				}
-			})
+			}
 			try {
 				if (work?.kind === 'joined') {
-					let offset = 0
-					for await (const chunk of body) {
-						await work.writeChunk(downloadName, offset, chunk)
-						offset += chunk.length
-					}
+					await writeScratchStream(work, downloadName, body, {size: downloadSize(res), onChunk: count})
 					if (hash.digest('hex') !== expected) {
 						await work.remove(downloadName)
 						throw new Error(`${img.name} didn’t match its publisher’s checksum, so it was discarded. Try again later.`)
 					}
 					return `joined:${downloadName}`
 				}
+				body.on('data', count)
 				await pipeline(body, createWriteStream(part, {mode: 0o600}))
 				if (hash.digest('hex') !== expected) throw new Error(`${img.name} didn’t match its publisher’s checksum, so it was discarded. Try again later.`)
 				await rename(part, downloadTarget)
@@ -1458,7 +1439,7 @@ function domainXml(m, kvm, uuid = '') {
 		if (work.kind === 'joined') {
 			await work.convert(imageName, diskName, diskSizeGb)
 			const size = await work.stat(diskName)
-			let offset = 0
+			let offset = await relayFromScratch(work, diskName, hostId, backupId, size) ? size : 0
 			while (offset < size) {
 				const chunk = await work.readChunk(diskName, offset, Math.min(MOVE_CHUNK, size - offset))
 				if (!chunk.length) throw new RpcError('BAD_GATEWAY', 'The scratch disk copy stopped early.')
@@ -1830,6 +1811,7 @@ function domainXml(m, kvm, uuid = '') {
 			const t = beginTask(m, 'create')
 
 			;(async () => {
+				let work = null
 				try {
 					await mkdir(dir, {recursive: true, mode: 0o700})
 					if (kind === 'cloud') await seed(m, img, {username, password})
@@ -1843,7 +1825,7 @@ function domainXml(m, kvm, uuid = '') {
 						m.answerIso = answer
 					}
 					step(5)
-					const work = useScratch ? await scratchWork() : null
+					work = useScratch ? await scratchWork() : null
 					if (useScratch && !work) throw new RpcError('PRECONDITION_FAILED', 'Scratch is needed for this create, and no scratch place is ready.')
 					const scratchDir = work?.kind === 'local' ? work.dir : null
 					// On a pool the disk is a file there, with a link in this folder; see disk-places.mjs.
@@ -1921,11 +1903,12 @@ function domainXml(m, kvm, uuid = '') {
 					busy.delete(id)
 					await save().catch(() => {})
 					if (resourceJob) await resourceGate.finish(resourceJob).catch(() => {})
-					if (useScratch && img && !m.state) {
+					if (work && img && !m.state) {
 						const imageName = `${img.id}.${img.kind === 'iso' ? 'iso' : 'qcow2'}`
-						await clearRemoteScratch(imageName)
-						const left = await scratchWork()
-						if (left?.kind === 'local') await rm(join(left.dir, imageName), {force: true}).catch(() => {})
+						try {
+							if (work.kind === 'joined') await work.remove(imageName)
+							else await rm(join(work.dir, imageName), {force: true})
+						} catch {}
 					}
 				}
 				if (input.connector !== false && !m.state && username && connectorKind(osId) !== 'unsupported') waitForGuestConnector(id, username)
@@ -6891,16 +6874,16 @@ function domainXml(m, kvm, uuid = '') {
 		}
 	}
 	async function remoteSha256(work, name) {
-		const hash = createHash('sha256')
-		const size = await work.stat(name)
-		let offset = 0
-		while (offset < size) {
-			const chunk = await work.readChunk(name, offset, Math.min(MOVE_CHUNK, size - offset))
-			if (!chunk.length) break
-			hash.update(chunk)
-			offset += chunk.length
-		}
-		return hash.digest('hex')
+		return scratchSha256(work, name)
+	}
+	const moveEndpoint = (host, backupId, name) => ({id: host, spec: {store: 'vm', backupId, name}})
+	async function relayFromScratch(work, name, host, backupId, size, onBytes) {
+		if (!work.streamEndpoint) return false
+		return relayStream({connector, from: work.streamEndpoint(name), to: moveEndpoint(host, backupId, name), size, onBytes})
+	}
+	async function relayToScratch(host, backupId, name, work, size) {
+		if (!work.streamEndpoint) return false
+		return relayStream({connector, from: moveEndpoint(host, backupId, name), to: work.streamEndpoint(name), size})
 	}
 	// paused: this move paused the VM, so its disks are settled and may be read under a shared lock (-U).
 	// Otherwise qemu-img's lock keeps a copy from reading a disk a running VM is writing.
@@ -6954,8 +6937,8 @@ function domainXml(m, kvm, uuid = '') {
 		else await mkdir(moveStage(backupId), {recursive: true, mode: 0o700})
 		for (const file of files) {
 			if (remote) {
-				let offset = 0
 				const size = Number(file.size) || 0
+				let offset = await relayToScratch(source, backupId, file.name, remote.work, size) ? size : 0
 				while (offset < size) {
 					const chunk = await readMoveChunk(source, backupId, file, offset, Math.min(MOVE_CHUNK, size - offset))
 					if (!chunk.bytes) throw new RpcError('BAD_GATEWAY', 'The scratch disk copy stopped early.')
@@ -7069,7 +7052,20 @@ function domainXml(m, kvm, uuid = '') {
 		for (const file of files) {
 			const size = Number(file.size) || 0
 			const base = done
-			if (source === 'server' && dest !== 'server') {
+			const held = source === 'server' ? moveScratchRemote.get(backupId)?.work : null
+			if (held) {
+				let streamed = false
+				if (dest !== 'server') streamed = await relayFromScratch(held, file.name, dest, backupId, size, fileBytes(base))
+				else if (held.streamEndpoint) {
+					await mkdir(moveStage(backupId), {recursive: true, mode: 0o700})
+					streamed = await pullStreamToFile({connector, from: held.streamEndpoint(file.name), path: join(moveStage(backupId), file.name), size, onBytes: fileBytes(base)})
+				}
+				if (streamed) {
+					done = base + size
+					await report(false)
+					continue
+				}
+			} else if (source === 'server' && dest !== 'server') {
 				if (await pushVmBackupFile(dest, backupId, file.name, join(moveStage(backupId), file.name), fileBytes(base))) {
 					done = base + size
 					await report(false)

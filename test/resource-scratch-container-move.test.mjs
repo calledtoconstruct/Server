@@ -198,6 +198,7 @@ test('a container move through joined scratch asks for the containers ability', 
 			call: async (_id, verb, args) => {
 				if (verb.startsWith('scratch-')) calls.push({verb, args})
 				if (verb === 'scratch-write') return stored.set(args.name, Buffer.from(args.data, 'base64')) && {ok: true}
+				if (verb === 'scratch-hash') throw new Error('Unknown action')
 				if (verb === 'scratch-stat') return {size: stored.get(args.name)?.length ?? 0}
 				if (verb === 'scratch-read') return {data: stored.get(args.name).subarray(args.offset, args.offset + args.length).toString('base64')}
 				if (verb === 'scratch-scrub') return {ok: true}

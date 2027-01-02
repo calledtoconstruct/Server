@@ -1,5 +1,6 @@
 import base64
 import gzip
+import hashlib
 import io
 import os
 import shutil
@@ -7,6 +8,7 @@ import stat
 import struct
 import tarfile
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -59,6 +61,7 @@ class ScratchCase(unittest.TestCase):
         yield agent.scratch_write, args
         yield agent.scratch_read, args
         yield agent.scratch_stat, args
+        yield agent.scratch_hash, args
         yield agent.scratch_delete, args
         yield agent.scratch_scrub, args
         yield agent.scratch_convert, dict(args, src=args["name"], dest="out.qcow2")
@@ -249,6 +252,40 @@ class ScratchTests(ScratchCase):
                 agent.scratch_write(self.args())
         self.assertEqual(self.outside_text(), b"secret")
 
+    def test_hash_is_computed_on_the_connector(self):
+        body = os.urandom(3 * 1024 * 1024 + 7)
+        self.put("guest.qcow2", body)
+        self.assertEqual(agent.scratch_hash(self.args())["sha256"], hashlib.sha256(body).hexdigest())
+        self.put("empty", b"")
+        self.assertEqual(agent.scratch_hash(self.args(name="empty"))["sha256"], hashlib.sha256(b"").hexdigest())
+        with self.assertRaises(RuntimeError):
+            agent.scratch_hash(self.args(name="missing"))
+
+    def test_hash_creates_nothing(self):
+        with self.assertRaises(RuntimeError):
+            agent.scratch_hash(self.args())
+        self.assertEqual(os.listdir(self.folder), [])
+
+    def test_tightens_a_subfolder_others_can_write(self):
+        self.put("guest.qcow2")
+        for mode in (0o777, 0o770, 0o702, 0o1777):
+            os.chmod(self.work, mode)
+            self.assertEqual(agent.scratch_stat(self.args()), {"size": 4})
+            self.assertEqual(stat.S_IMODE(os.stat(self.work).st_mode), 0o700)
+        os.chmod(self.work, 0o755)
+        agent.scratch_stat(self.args())
+        self.assertEqual(stat.S_IMODE(os.stat(self.work).st_mode), 0o755)
+
+    def test_refuses_a_subfolder_that_stays_writable_by_others(self):
+        self.put("guest.qcow2")
+        os.chmod(self.work, 0o777)
+        for effect in (None, PermissionError("no")):
+            with mock.patch("agent.os.fchmod", side_effect=effect), mock.patch("agent.os.chmod", side_effect=effect):
+                for fn, args in self.every_action(self.args()):
+                    with self.assertRaises(RuntimeError, msg=fn.__name__):
+                        fn(args)
+        self.assertEqual(os.listdir(self.work), ["guest.qcow2"])
+
     def test_scrub_rewrites_inside_the_subfolder(self):
         raw = io.BytesIO()
         with tarfile.open(fileobj=raw, mode="w:gz") as tar:
@@ -284,7 +321,7 @@ class ScratchPermissionTests(ScratchCase):
             self.assertFalse(refused["ok"])
             self.assertFalse(os.path.exists(self.work))
             self.assertTrue(self.call({"manage": True, guest: True}, "scratch-write", guest=guest)["ok"])
-            for name in ("scratch-read", "scratch-stat", "scratch-delete"):
+            for name in ("scratch-read", "scratch-stat", "scratch-hash", "scratch-delete"):
                 self.assertFalse(self.call({"manage": True, other: True}, name, guest=guest)["ok"])
                 self.assertTrue(self.call({"manage": True, guest: True}, name, guest=guest)["ok"])
             shutil.rmtree(self.work)
@@ -390,3 +427,171 @@ class ScratchConvertTests(ScratchCase):
         self.assertEqual(head[:4], b"QFI\xfb")
         self.assertEqual(struct.unpack(">Q", head[24:32])[0], 1024 ** 3)
         self.assertEqual(sorted(os.listdir(self.work)), ["again.qcow2", "disk.qcow2", "src.img"])
+
+
+class FakeWs:
+    def __init__(self):
+        self.binary = []
+
+    def send_binary(self, data):
+        self.binary.append(bytes(data))
+
+
+def wait_for(fn, seconds=3):
+    end = time.time() + seconds
+    while time.time() < end:
+        found = fn()
+        if found:
+            return found
+        time.sleep(0.01)
+    raise AssertionError("timed out")
+
+
+class ScratchChannelTests(ScratchCase):
+    def connect(self, allowed=None):
+        conn = agent.Connection.__new__(agent.Connection)
+        conn.allowed = {"manage": True, "vms": True} if allowed is None else allowed
+        conn.channels = {}
+        conn.ws = FakeWs()
+        conn.sent = []
+        conn.send = conn.sent.append
+        self.addCleanup(lambda: [ch.close() for ch in list(conn.channels.values())])
+        return conn
+
+    def open(self, conn, mode, ch=1, **extra):
+        msg = dict({"op": "open", "ch": ch, "kind": "backup", "mode": mode, "store": "scratch", "guest": "vms", "folder": self.folder, "name": "guest.qcow2", "size": 4, "chunk": 256 * 1024, "window": 32}, **extra)
+        conn.handle(msg)
+        return conn.sent[0]
+
+    def closed(self, conn):
+        return wait_for(lambda: next((m for m in conn.sent if m["op"] == "closed"), None))
+
+    def read(self, name="guest.qcow2"):
+        with open(os.path.join(self.work, name), "rb") as handle:
+            return handle.read()
+
+    def test_streams_a_file_out(self):
+        body = os.urandom(600 * 1024)
+        self.put("guest.qcow2", body)
+        conn = self.connect()
+        self.assertEqual(self.open(conn, "read")["size"], len(body))
+        self.assertEqual(self.closed(conn)["code"], 1000)
+        self.assertEqual(b"".join(frame[4:] for frame in conn.ws.binary), body)
+
+    def test_a_write_lands_beside_the_file_and_replaces_it_on_commit(self):
+        self.put("guest.qcow2", b"older copy")
+        conn = self.connect()
+        self.assertTrue(self.open(conn, "write")["ready"])
+        conn.channels[1].write(b"ne")
+        conn.channels[1].write(b"w!")
+        self.assertEqual(self.read(), b"older copy")
+        temps = [name for name in os.listdir(self.work) if name != "guest.qcow2"]
+        self.assertEqual(len(temps), 1)
+        self.assertTrue(temps[0].startswith("."))
+        conn.handle({"op": "commit", "ch": 1})
+        self.assertEqual(self.closed(conn)["code"], 1000)
+        self.assertEqual(self.read(), b"new!")
+        self.assertEqual(os.listdir(self.work), ["guest.qcow2"])
+
+    def test_a_first_write_creates_the_subfolder(self):
+        conn = self.connect()
+        self.open(conn, "write")
+        conn.channels[1].write(b"disk")
+        conn.handle({"op": "commit", "ch": 1})
+        self.assertEqual(self.closed(conn)["code"], 1000)
+        self.assertEqual(self.read(), b"disk")
+        self.assertEqual(os.listdir(self.folder), ["modc-scratch"])
+
+    def test_an_unfinished_write_leaves_the_old_copy(self):
+        self.put("guest.qcow2", b"old")
+        endings = (
+            lambda conn: conn.handle({"op": "close", "ch": 1}),
+            lambda conn: (conn.handle({"op": "commit", "ch": 1}), self.closed(conn)),
+            lambda conn: conn.channels[1].write(b"too long"),
+        )
+        for end in endings:
+            conn = self.connect()
+            self.open(conn, "write")
+            conn.channels[1].write(b"ne")
+            end(conn)
+            self.assertEqual(self.read(), b"old")
+            self.assertEqual(os.listdir(self.work), ["guest.qcow2"])
+
+    def test_a_link_planted_before_commit_is_not_replaced(self):
+        conn = self.connect()
+        self.open(conn, "write")
+        conn.channels[1].write(b"disk")
+        os.symlink(self.outside, os.path.join(self.work, "guest.qcow2"))
+        conn.handle({"op": "commit", "ch": 1})
+        self.assertEqual(self.closed(conn)["code"], 1011)
+        self.assertEqual(os.listdir(self.work), ["guest.qcow2"])
+        self.assertEqual(self.outside_text(), b"secret")
+
+    def test_needs_manage_and_the_guest_ability(self):
+        self.put("guest.qcow2")
+        for guest, other in (("vms", "containers"), ("containers", "vms")):
+            for mode in ("read", "write"):
+                for allowed in ({guest: True}, {"manage": True, other: True}, {"manage": True, "files": True, "backup": True}):
+                    conn = self.connect(allowed)
+                    self.assertEqual(self.open(conn, mode, guest=guest)["op"], "closed")
+                    self.assertEqual(conn.channels, {})
+                conn = self.connect({"manage": True, guest: True})
+                self.assertEqual(self.open(conn, mode, guest=guest)["op"], "file")
+        for guest in (None, "files", "manage", ["vms"]):
+            conn = self.connect({name: True for name in agent.ABILITY_NAMES})
+            self.assertEqual(self.open(conn, "read", guest=guest)["op"], "closed")
+
+    def test_keeps_the_scratch_path_rules(self):
+        os.mkdir(self.work, 0o700)
+        os.symlink(self.outside, os.path.join(self.work, "soft"))
+        os.link(self.outside, os.path.join(self.work, "hard"))
+        hidden = os.path.join(self.base, ".hidden")
+        os.mkdir(hidden)
+        bad = [{"name": "soft"}, {"name": "hard"}, {"name": "../outside"}, {"name": ".x"}, {"folder": "/etc"}, {"folder": hidden}, {"folder": os.path.join(self.base, "missing")}]
+        for mode in ("read", "write"):
+            for extra in bad:
+                conn = self.connect()
+                reply = self.open(conn, mode, **extra)
+                self.assertEqual((reply["op"], reply.get("code")), ("closed", 1011), extra)
+                self.assertNotIn("backup", reply["reason"])
+        self.assertEqual(sorted(os.listdir(self.work)), ["hard", "soft"])
+        self.assertEqual(os.listdir(hidden), [])
+        self.assertEqual(self.outside_text(), b"secret")
+
+    def test_reading_creates_nothing_and_bad_requests_are_refused(self):
+        for mode, extra in (("read", {}), ("write", {"size": -1}), ("write", {"size": "4"}), ("append", {})):
+            conn = self.connect()
+            reply = self.open(conn, mode, **extra)
+            self.assertEqual(reply["op"], "closed")
+            self.assertNotEqual(reply["reason"], "That backup isn’t valid")
+        self.assertEqual(os.listdir(self.folder), [])
+
+    def test_channels_release_their_descriptors(self):
+        self.put("guest.qcow2")
+        os.symlink(self.outside, os.path.join(self.work, "soft"))
+        fds = "/proc/self/fd"
+        if not os.path.isdir(fds):
+            self.skipTest("needs /proc")
+        before = len(os.listdir(fds))
+        for mode in ("read", "write"):
+            self.open(self.connect(), mode, name="soft")
+        conn = self.connect()
+        self.open(conn, "read")
+        self.closed(conn)
+        conn = self.connect()
+        self.open(conn, "write")
+        conn.channels[1].write(b"disk")
+        conn.handle({"op": "commit", "ch": 1})
+        self.closed(conn)
+        conn = self.connect()
+        self.open(conn, "write")
+        conn.handle({"op": "close", "ch": 1})
+        self.assertEqual(len(os.listdir(fds)), before)
+
+
+class ScratchChannelFallbackTests(ScratchChannelTests):
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.object(agent, "_SCRATCH_DIR_FD", False)
+        patcher.start()
+        self.addCleanup(patcher.stop)

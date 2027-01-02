@@ -39,7 +39,7 @@ import {
 import {RpcError} from './rpc.mjs'
 import {backupClaims, claimAt, containerCreateClaims, diskClaims, moveClaims, moveWorkClaims, resizeClaims, restoreClaims, startClaims} from './resource/claims.mjs'
 import {internalOf, withInternal} from './resource/internal.mjs'
-import {openScratchWork} from './resource/scratch-files.mjs'
+import {openScratchWork, relayStream, scratchSha256, writeScratchStream} from './resource/scratch-files.mjs'
 import {handOff, startGate} from './guest-handoff.mjs'
 import {buildMovePreview, combineLiveCapabilities, connectorEndsCurrent, incusLiveCapability} from './guest-move.mjs'
 import {containerCpuFit, parseCpuFlags} from './guest-cpu.mjs'
@@ -1655,28 +1655,21 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 			await exportScratch(instance, file, work)
 			return
 		}
-		await new Promise((resolve, reject) => {
-			const child = spawn('incus', ['export', instance, '-', '--instance-only'], {stdio: ['ignore', 'pipe', 'pipe']})
-			let offset = 0
-			let pending = Promise.resolve()
-			const stop = (error) => {
-				child.stdout.resume()
-				child.kill('SIGTERM')
-				reject(error)
-			}
-			child.stdout.on('data', (chunk) => {
-				child.stdout.pause()
-				pending = pending.then(async () => {
-					await work.writeChunk(file, offset, chunk)
-					offset += chunk.length
-					child.stdout.resume()
-				}).catch(stop)
-			})
-			child.on('error', reject)
-			child.on('close', (code) => {
-				pending.then(() => code === 0 ? resolve() : reject(new RpcError('BAD_GATEWAY', 'The container export failed.')), reject)
-			})
+		const child = spawn('incus', ['export', instance, '-', '--instance-only'], {stdio: ['ignore', 'pipe', 'ignore']})
+		const exited = new Promise((resolve) => {
+			child.on('error', (error) => resolve({error}))
+			child.on('close', (code) => resolve({code}))
 		})
+		try {
+			await writeScratchStream(work, file, child.stdout)
+		} catch (error) {
+			child.kill('SIGTERM')
+			child.stdout.destroy()
+			throw error
+		}
+		const {code, error} = await exited
+		if (error) throw error
+		if (code !== 0) throw new RpcError('BAD_GATEWAY', 'The container export failed.')
 	}
 	function serverCopyDir(file) {
 		if (file && moveCopyDirs.has(file)) return moveCopyDirs.get(file)
@@ -3145,15 +3138,7 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 			if (remote) {
 				const size = await remote.stat(file)
 				if (!size) return false
-				const hash = createHash('sha256')
-				let offset = 0
-				while (offset < size) {
-					const chunk = await remote.readChunk(file, offset, Math.min(MOVE_CHUNK, size - offset))
-					if (!chunk.length) return false
-					hash.update(chunk)
-					offset += chunk.length
-				}
-				return hash.digest('hex') === want
+				return (await scratchSha256(remote, file)) === want
 			}
 			return (await fileSha256(join(serverCopyDir(file), file))) === want
 		}
@@ -3293,7 +3278,10 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 			}
 		}
 		let streamed = false
-		if (isServerDest(source) && !isServerDest(dest)) {
+		const held = isServerDest(source) ? moveScratchRemote.get(file) : null
+		if (held && !isServerDest(dest)) {
+			streamed = Boolean(held.streamEndpoint) && await relayStream({connector, from: held.streamEndpoint(file), to: {id: dest, spec: {store: 'lxc', name: file}}, size, onBytes: report})
+		} else if (isServerDest(source) && !isServerDest(dest)) {
 			streamed = await pushLxcBackupFile(dest, file, join(serverCopyDir(file), file), report)
 		} else if (!isServerDest(source) && isServerDest(dest)) {
 			const dir = serverCopyDir(file)
@@ -4850,16 +4838,7 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 			if (source === 'server' && moveScratchRemote.has(file)) {
 				const remote = moveScratchRemote.get(file)
 				await remote.scrub(file, sharePath)
-				const size = await remote.stat(file)
-				const hash = createHash('sha256')
-				let offset = 0
-				while (offset < size) {
-					const chunk = await remote.readChunk(file, offset, Math.min(MOVE_CHUNK, size - offset))
-					if (!chunk.length) throw new RpcError('BAD_GATEWAY', 'The scratch copy stopped early.')
-					hash.update(chunk)
-					offset += chunk.length
-				}
-				await remote.writeChunk(`${file}.sha256`, 0, `${hash.digest('hex')}\n`)
+				await remote.writeChunk(`${file}.sha256`, 0, `${await scratchSha256(remote, file)}\n`)
 			} else if (source === 'server') {
 				await scrubInstanceBackup(join(serverCopyDir(file), file), sharePath)
 				await writeContainerHash(serverCopyDir(file), file)

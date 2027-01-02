@@ -8244,6 +8244,7 @@ _SCRATCH_OPEN = _SCRATCH_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "
 _SCRATCH_UNSAFE_DIR = "The modc-scratch folder there is a link, isn’t a folder, or belongs to someone else."
 _SCRATCH_UNSAFE_FILE = "That scratch file is a link or isn’t a plain file."
 _SCRATCH_MISSING_FILE = "That scratch file isn’t there"
+_SCRATCH_OPEN_DIR = "Other users can write to the modc-scratch folder there, and it couldn’t be made private."
 
 
 def require_scratch_guest(allowed, guest):
@@ -8339,6 +8340,18 @@ def _check_scratch_dir(st):
         raise RuntimeError(_SCRATCH_UNSAFE_DIR)
 
 
+def _tighten_scratch_dir(st, chmod, restat):
+    if IS_WINDOWS or not st.st_mode & 0o022:
+        return
+    try:
+        chmod(0o700)
+        st = restat()
+    except OSError as e:
+        raise RuntimeError(_SCRATCH_OPEN_DIR) from e
+    if st.st_mode & 0o022:
+        raise RuntimeError(_SCRATCH_OPEN_DIR)
+
+
 def _scratch_opened_path(fd, path):
     if IS_MAC or os.path.isdir("/proc/self/fd"):
         return _fd_real(fd)
@@ -8369,13 +8382,16 @@ def open_scratch_dir(folder, create=False):
             return None
         _check_scratch_dir(st)
         if parent.fd is None:
+            _tighten_scratch_dir(st, lambda mode: os.chmod(target, mode), lambda: os.stat(target, follow_symlinks=False))
             return ScratchDir(path)
         try:
             fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY | _SCRATCH_NOFOLLOW, **where)
         except OSError as e:
             raise RuntimeError(_SCRATCH_UNSAFE_DIR) from e
         try:
-            _check_scratch_dir(os.fstat(fd))
+            st = os.fstat(fd)
+            _check_scratch_dir(st)
+            _tighten_scratch_dir(st, lambda mode: os.fchmod(fd, mode), lambda: os.fstat(fd))
         except BaseException:
             os.close(fd)
             raise
@@ -8526,6 +8542,21 @@ def scratch_stat(args):
     return {"size": st.st_size if st else 0}
 
 
+def scratch_hash(args):
+    args = args or {}
+    name = check_scratch_name(args.get("name"))
+    with _existing_scratch_dir(args.get("folder")) as sdir:
+        fd = open_scratch_file(sdir, name)
+    digest = hashlib.sha256()
+    with os.fdopen(fd, "rb") as fh:
+        while True:
+            raw = fh.read(1024 * 1024)
+            if not raw:
+                break
+            digest.update(raw)
+    return {"sha256": digest.hexdigest()}
+
+
 def scratch_delete(args):
     args = args or {}
     name = check_scratch_name(args.get("name"))
@@ -8603,13 +8634,17 @@ def scratch_convert(args):
     return {"ok": True}
 
 
-SCRATCH_ACTIONS = {"scratch-write": scratch_write, "scratch-read": scratch_read, "scratch-stat": scratch_stat, "scratch-delete": scratch_delete, "scratch-convert": scratch_convert, "scratch-scrub": scratch_scrub}
+SCRATCH_ACTIONS = {"scratch-write": scratch_write, "scratch-read": scratch_read, "scratch-stat": scratch_stat, "scratch-hash": scratch_hash, "scratch-delete": scratch_delete, "scratch-convert": scratch_convert, "scratch-scrub": scratch_scrub}
 SCRATCH_ACTION_GUEST = {"scratch-convert": "vms", "scratch-scrub": "containers"}
 
 
-def scratch_call(name, args, allowed):
+def require_scratch_manage(allowed):
     if not (allowed or {}).get("manage"):
         raise RuntimeError("This computer doesn’t allow managing")
+
+
+def scratch_call(name, args, allowed):
+    require_scratch_manage(allowed)
     fn = SCRATCH_ACTIONS.get(name)
     if not fn:
         raise RuntimeError("Unknown action")
@@ -8619,6 +8654,90 @@ def scratch_call(name, args, allowed):
     if SCRATCH_ACTION_GUEST.get(name, guest) != guest:
         raise RuntimeError("That scratch action isn’t for this kind of guest.")
     return fn(args)
+
+
+def fd_read_channel(conn, ch, fd, spec):
+    try:
+        st = os.fstat(fd)
+        return FileRead(conn, ch, None, fd=fd, size=st.st_size, mtime=int(st.st_mtime * 1000), chunk=spec.get("chunk"), window=spec.get("window"))
+    except Exception:
+        os.close(fd)
+        raise
+
+
+class ScratchWrite(BackupWrite):
+    def __init__(self, conn, ch, spec, size):
+        Channel.__init__(self, conn, ch)
+        if type(size) is not int or size < 0:
+            raise RuntimeError("That scratch file’s size isn’t usable")
+        self.name = check_scratch_name(spec.get("name"))
+        self.sdir = open_scratch_dir(spec.get("folder"), create=True)
+        try:
+            stat_scratch_file(self.sdir, self.name)
+            self.fd, self.temp = create_scratch_temp(self.sdir)
+        except BaseException:
+            self.sdir.close()
+            raise
+        self.got, self.expect, self.committing = 0, size, False
+        self.lock = threading.Lock()
+        try:
+            self.conn.send({"op": "file", "ch": ch, "ready": True})
+        except Exception:
+            self._drop()
+            raise
+
+    def _commit(self):
+        with self.lock:
+            if self.closed or self.committing or self.fd is None:
+                return
+            self.committing = True
+            if self.got != self.expect:
+                self._fail("The scratch copy arrived short")
+                return
+            fd, self.fd = self.fd, None
+        try:
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            commit_scratch_temp(self.sdir, self.temp, self.name)
+        except Exception as e:  # noqa: BLE001
+            self._fail(str(e) if isinstance(e, RuntimeError) else "Couldn’t write that scratch file")
+            return
+        self.sdir.close()
+        self.ended("")
+
+    def _drop(self):
+        fd, self.fd = self.fd, None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        discard_scratch_temp(self.sdir, self.temp)
+        self.sdir.close()
+
+    def close(self):
+        with self.lock:
+            if self.closed:
+                return
+            self.closed = True
+            if not self.committing:
+                self._drop()
+
+
+def open_scratch_channel(conn, ch, spec, allowed):
+    require_scratch_manage(allowed)
+    require_scratch_guest(allowed, spec.get("guest"))
+    mode = spec.get("mode")
+    if mode == "read":
+        name = check_scratch_name(spec.get("name"))
+        with _existing_scratch_dir(spec.get("folder")) as sdir:
+            fd = open_scratch_file(sdir, name)
+        return fd_read_channel(conn, ch, fd, spec)
+    if mode == "write":
+        return ScratchWrite(conn, ch, spec, spec.get("size"))
+    raise RuntimeError("Say whether to read or write the scratch file")
 
 
 _facts_lock = threading.Lock()
@@ -11115,6 +11234,12 @@ class Connection:
                 return
             if kind == "backup":
                 store = msg.get("store")
+                if store == "scratch":
+                    try:
+                        self.channels[ch] = open_scratch_channel(self, ch, msg, self.allowed)
+                    except Exception as e:  # noqa: BLE001
+                        self.send({"op": "closed", "ch": ch, "code": 1011, "reason": str(e)[:200]})
+                    return
                 ability = "containers" if store == "lxc" else "backup" if store == "computer" else "vms"
                 if not self.allowed.get(ability):
                     label = "system containers" if ability == "containers" else "backups" if ability == "backup" else "virtual machines"

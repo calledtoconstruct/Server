@@ -17,6 +17,7 @@ import {createKeyedLock} from './locks.mjs'
 import {cleanLook} from './looks.mjs'
 import {updateNics} from './nics.mjs'
 import {sumWatts} from './cpu-energy.mjs'
+import {checkScratchPath} from './resource/scratch.mjs'
 import {RpcError} from './rpc.mjs'
 import {TAB_NAME, parseResize} from './terminal.mjs'
 import {cleanAddressList} from './fleet-addresses.mjs'
@@ -40,6 +41,8 @@ const BACKUP_ID = /^[\w][\w.-]{0,150}$/
 const VM_BACKUP_FILE = /^(?:[a-z][a-z0-9]{0,15}\.qcow2|machine\.json|seed\.iso)$/
 const LXC_BACKUP_FILE = /^([a-z]([a-z0-9-]{0,61}[a-z0-9])?)--(\d{8}T\d{6}Z)\.tar\.gz(?:\.sha256)?$/
 const STORE_SOURCE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
+const SCRATCH_FILE = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,179}$/
+const SCRATCH_GUESTS = new Set(['vms', 'containers'])
 // Keep about 2 MiB in flight at most, and grow that with the round trip so a slower link
 // still fills. Four chunks is the floor the file channel already used.
 export function transferWindow(rttMs, chunk = FILE_CHUNK) {
@@ -49,6 +52,9 @@ export function transferWindow(rttMs, chunk = FILE_CHUNK) {
 	const rtt = Math.max(1, Math.min(500, measured))
 	const bytes = Math.min(2 * 1024 * 1024, Math.max(256 * 1024, rtt * 64 * 1024))
 	return Math.max(4, Math.min(32, Math.ceil(bytes / size)))
+}
+function scratchAbilities(guest) {
+	return SCRATCH_GUESTS.has(guest) ? ['manage', guest] : ['manage']
 }
 function backupAbility(store) {
 	if (store === 'lxc') return 'containers'
@@ -75,6 +81,15 @@ function cleanBackupOpen(input) {
 		const parts = path.split('/').filter(Boolean)
 		if (!STORE_SOURCE.test(source) || !parts.length || parts.some((part) => part === '.' || part === '..' || part.includes('\0') || part.length > 200)) return null
 		return {kind: 'backup', mode, store, source, path: parts.join('/')}
+	}
+	if (store === 'scratch') {
+		const {guest, folder, name} = input
+		if (!SCRATCH_GUESTS.has(guest) || typeof name !== 'string' || !SCRATCH_FILE.test(name)) return null
+		try {
+			return {kind: 'backup', mode, store, guest, folder: checkScratchPath(folder, {joined: true}), name}
+		} catch {
+			return null
+		}
 	}
 	return null
 }
@@ -1152,8 +1167,9 @@ export function createConnector({dataDir, tlsDir, connectorDir = fileURLToPath(n
 		const l = live.get(a.id)
 		if (l) {
 			for (const [ch, channel] of [...l.channels]) {
-				const ability = channelAbility(channel)
-				if (ability && !may(a, ability)) closeLiveChannel(l, ch, switchedOff(a.name, ability))
+				const needs = channel?.kind === 'backup' && channel.store === 'scratch' ? scratchAbilities(channel.guest) : [channelAbility(channel)]
+				const ability = needs.find((need) => need && !may(a, need))
+				if (ability) closeLiveChannel(l, ch, switchedOff(a.name, ability))
 			}
 			if (!may(a, 'terminal') && l.ws.readyState === l.ws.OPEN) {
 				try {
@@ -1197,6 +1213,11 @@ export function createConnector({dataDir, tlsDir, connectorDir = fileURLToPath(n
 	function call(id, name, args = {}, timeout = 10 * 60_000, onProgress) {
 		const l = live.get(id)
 		if (!l) return Promise.reject(new RpcError('PRECONDITION_FAILED', 'That computer is offline right now'))
+		if (String(name).startsWith('scratch-')) {
+			const a = find(id)
+			const off = a && scratchAbilities(args?.guest).find((ability) => !may(a, ability))
+			if (off) return Promise.reject(new RpcError('FORBIDDEN', switchedOff(a.name, off)))
+		}
 		const n = ++l.nextCall
 		return new Promise((resolve, reject) => {
 			const timer = setTimeout(() => (l.calls.delete(n), reject(new RpcError('BAD_GATEWAY', 'That computer didn’t answer in time'))), timeout)
@@ -1801,6 +1822,7 @@ export function createConnector({dataDir, tlsDir, connectorDir = fileURLToPath(n
 		const channel = {
 			kind: open.kind === 'backup' ? 'backup' : 'file',
 			store: open.store,
+			guest: open.guest,
 			end: (err) => finish(err instanceof RpcError ? err : new RpcError('BAD_GATEWAY', 'The computer went offline')),
 			onBinary(buf) {
 				chain = chain.then(() => applyBinary(buf)).catch((e) => finish(e instanceof RpcError ? e : new RpcError('BAD_GATEWAY', 'Couldn’t transfer that file')))
@@ -1946,12 +1968,17 @@ export function createConnector({dataDir, tlsDir, connectorDir = fileURLToPath(n
 		if (session.failure) throw session.failure
 		return session.result
 	}
-	async function requireBackupStream(id, store) {
+	async function requireBackupStream(id, {store, guest}) {
 		await loaded
 		const a = find(String(id ?? ''))
 		if (!a) throw new RpcError('NOT_FOUND', 'That computer isn’t joined to this server')
 		const l = live.get(a.id)
 		if (!l) throw new RpcError('PRECONDITION_FAILED', 'That computer is offline right now')
+		if (store === 'scratch') {
+			const off = scratchAbilities(guest).find((ability) => !may(a, ability))
+			if (off) throw new RpcError('FORBIDDEN', switchedOff(a.name, off))
+			return {a, l}
+		}
 		const ability = backupAbility(store)
 		if (!may(a, ability)) throw new RpcError('FORBIDDEN', `${ability === 'vms' ? 'Virtual machines' : ability === 'containers' ? 'Containers' : 'Backups'} aren’t switched on for ${a.name}`)
 		return {a, l}
@@ -1960,7 +1987,7 @@ export function createConnector({dataDir, tlsDir, connectorDir = fileURLToPath(n
 		const open = cleanBackupOpen({...input, mode: 'read'})
 		if (!open) throw new RpcError('BAD_REQUEST', 'That backup isn’t valid')
 		if (typeof writeChunk !== 'function') throw new RpcError('BAD_REQUEST', 'Nowhere to write that backup')
-		const {l} = await requireBackupStream(id, open.store)
+		const {l} = await requireBackupStream(id, open)
 		const session = openFileSession(l, {...open, chunk: BACKUP_CHUNK, window: transferWindow(l.rttMs, BACKUP_CHUNK)}, writeChunk)
 		await session.ready
 		if (session.failure) throw session.failure
@@ -1978,7 +2005,7 @@ export function createConnector({dataDir, tlsDir, connectorDir = fileURLToPath(n
 		const open = cleanBackupOpen({...input, mode: 'write'})
 		if (!open) throw new RpcError('BAD_REQUEST', 'That backup isn’t valid')
 		if (typeof readChunk !== 'function') throw new RpcError('BAD_REQUEST', 'Nowhere to read that backup')
-		const {l} = await requireBackupStream(id, open.store)
+		const {l} = await requireBackupStream(id, open)
 		const session = openFileSession(l, {...open, size, chunk: BACKUP_CHUNK, window: transferWindow(l.rttMs, BACKUP_CHUNK)}, async () => {})
 		await session.ready
 		if (session.failure) throw session.failure
