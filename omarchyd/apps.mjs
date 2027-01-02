@@ -5111,7 +5111,7 @@ export function createApps({dataDir, home = os.homedir(), webPort = 7780, run = 
 		const destId = dest.server ? 'server' : dest.id
 		const measured = found.local ? await localMoveBytes(appId) : await remoteMoveBytes(found.host, appId)
 		const folders = plan?.choice === 'copy' ? plan.attachments.map((item) => ({bytes: Number(preview.storage?.rows?.find((row) => row.id === item.id)?.bytes) || 0, at: appAt(destId, item.path)})) : []
-		return {operation: 'app.move', machineId: destId, ...appMoveClaims({appBytes: measured > 0 ? measured : UNKNOWN_MOVE_BYTES, folders, sourceId, destId, sourceAt: appAt(sourceId), destAt: appAt(destId), copyAt: appAt(sourceId, movesDir), relayAt: appAt('server', movesDir)})}
+		return {operation: 'app.move', machineId: destId, ...appMoveClaims({appBytes: measured > 0 ? measured : UNKNOWN_MOVE_BYTES, folders, sourceId, destId, sourceAt: appAt(sourceId), destAt: appAt(destId), copyAt: appAt(sourceId, movesDir), relayAt: appAt('server', movesDir), stageAt: appAt(destId, movesDir)})}
 	}
 	async function move(input, ctx) {
 		if (!resourceGate) return moveNow(input, ctx, false)

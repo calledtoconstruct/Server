@@ -582,7 +582,7 @@ test('copied folders are charged where they land', async (t) => {
 	await mkdir(here)
 	await refused(env.call('apps.move', {...BACK, ...copy, destinations: {'folder:/mnt/media/movies': here}}), 'app.move')
 	assert.deepEqual(g.seen.held[0].steps, [step(OTHER, [disk(6900, 'apps')]), step('server', [disk(6000, env.moves)]), step(FAR, [disk(6900, 'apps')]), step(OTHER, [], [disk(6000, 'apps')])])
-	assert.deepEqual(g.seen.held[1].steps[1], step('server', [disk(6000, env.installed), disk(900, here)]))
+	assert.deepEqual(g.seen.held[1].steps[1], step('server', [disk(6000, env.installed), disk(900, here), disk(900, env.moves)]))
 })
 
 for (const [label, name, input, store] of [['a remote install', 'apps.install', INSTALL, true], ['an app move', 'apps.move', OUT, false]]) {
@@ -645,4 +645,10 @@ test('the new claim builders refuse an unknown size', () => {
 	assert.deepEqual(claims.diskClaims({bytes: 0}), {missing: 'disk'})
 	assert.deepEqual(claims.diskClaims({bytes: 5, at: 'vms'}), {claims: [disk(5, 'vms')]})
 	assert.deepEqual(claims.appMoveClaims({appBytes: 0}), {missing: 'disk'})
+})
+
+test('an app move onto this server stages the largest copied folder', () => {
+	const folders = [{bytes: 300, at: '/tank/a'}, {bytes: 800, at: '/tank/b'}]
+	const built = claims.appMoveClaims({appBytes: 100, folders, sourceId: FAR, destId: 'server', sourceAt: 'apps', destAt: '/apps', stageAt: '/moves'})
+	assert.deepEqual(built.steps[1], step('server', [disk(100, '/apps'), disk(300, '/tank/a'), disk(800, '/tank/b'), disk(800, '/moves')]))
 })

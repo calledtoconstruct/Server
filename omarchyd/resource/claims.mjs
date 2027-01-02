@@ -62,7 +62,7 @@ export function moveClaims({guestBytes, sourceId = 'server', destId = 'server', 
 	}
 }
 
-export function appMoveClaims({appBytes, folders = [], sourceId = 'server', destId = 'server', sourceAt = '', destAt = '', copyAt = '', relayAt = ''}) {
+export function appMoveClaims({appBytes, folders = [], sourceId = 'server', destId = 'server', sourceAt = '', destAt = '', copyAt = '', relayAt = '', stageAt = ''}) {
 	const size = Number(appBytes) || 0
 	if (!(size > 0)) return {missing: 'disk'}
 	const step = (machineId, claims, releases = []) => ({operation: 'app.move', machineId, claims, releases})
@@ -74,11 +74,12 @@ export function appMoveClaims({appBytes, folders = [], sourceId = 'server', dest
 		written.set(at, (written.get(at) ?? 0) + Number(folder.bytes))
 	}
 	const relayed = sourceId !== 'server' && destId !== 'server'
+	const staged = staging > 0 && destId === 'server' && sourceId !== 'server' ? [disk(staging, stageAt || destAt)] : []
 	return {
 		steps: [
 			step(sourceId, [disk(size + staging, copyAt || sourceAt)]),
 			...(relayed ? [step('server', [disk(size, relayAt)])] : []),
-			step(destId, [...written].map(([at, amount]) => disk(amount, at))),
+			step(destId, [...[...written].map(([at, amount]) => disk(amount, at)), ...staged]),
 			step(sourceId, [], [disk(size, sourceAt)]),
 		],
 	}
