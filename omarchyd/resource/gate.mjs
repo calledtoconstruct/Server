@@ -164,8 +164,19 @@ export function createGate({facts, ledger, commit, evaluateOnly, requests = null
 
 	async function finish(jobId) {
 		if (!jobId) return
-		await ledger.confirm(jobId)
-		await drain()
+		await thenDrain(() => ledger.confirm(jobId), drain)
+	}
+
+	async function thenDrain(settle, next) {
+		let failed = false
+		try {
+			return await settle()
+		} catch (error) {
+			failed = true
+			throw error
+		} finally {
+			await (failed ? next().catch(() => {}) : next())
+		}
 	}
 
 	async function unresolve(jobId, note) {
@@ -185,19 +196,18 @@ export function createGate({facts, ledger, commit, evaluateOnly, requests = null
 			if (!allowed) {
 				throw new RpcError('PRECONDITION_FAILED', holdsQueue(job) ? 'That job is still running and can’t be released.' : 'That job has already finished.')
 			}
-			let released
-			try {
-				released = await ledger.release(jobId)
-			} finally {
-				requests?.forget(jobId)
-				const waiter = waiters.get(jobId)
-				if (waiter) {
-					waiters.delete(jobId)
-					waiter.reject(new RpcError('PRECONDITION_FAILED', 'The owner released this queued request.'))
+			return thenDrain(async () => {
+				try {
+					return await ledger.release(jobId)
+				} finally {
+					requests?.forget(jobId)
+					const waiter = waiters.get(jobId)
+					if (waiter) {
+						waiters.delete(jobId)
+						waiter.reject(new RpcError('PRECONDITION_FAILED', 'The owner released this queued request.'))
+					}
 				}
-			}
-			await drainNow()
-			return released
+			}, drainNow)
 		})
 	}
 

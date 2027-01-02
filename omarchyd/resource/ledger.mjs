@@ -1,12 +1,16 @@
 import {randomBytes} from 'node:crypto'
 
 import {readJsonState, writeAtomic} from '../atomic.mjs'
+import {RpcError} from '../rpc.mjs'
 import {holdsQueue, readingFor} from './evaluate.mjs'
 
 const SECRET = /pass|secret|token|key|credential/i
 const PRIVATE = /env$|^env|environment|setup|userdata|cloudinit|cloudconfig|config|compose|script$|^script|command|preseed|kickstart|autoinstall|answerfile|runcmd|auth|cert|cookie|bearer|licen[cs]e|private|pwd|^(pin|otp|totp|vars|variables|values|settings|seed|payload|content|contents)$/
 const HISTORY = 50
 const NOTE_LENGTH = 400
+export const MAX_QUEUED = 100
+export const MAX_DESCRIPTOR = 256 * 1024
+const INHERITED = 'This job was left unfinished by an earlier version and was released.'
 
 function clean(value) {
 	if (Array.isArray(value)) return value.map(clean)
@@ -35,6 +39,8 @@ function hasPrivate(value) {
 	return Object.entries(value).some(([key, item]) => privateField(key, item) || hasPrivate(item))
 }
 
+const oversized = (value) => Buffer.byteLength(JSON.stringify(value ?? {})) > MAX_DESCRIPTOR
+
 function resumeOf({procedure, input, userId, resumable}) {
 	if (resumable === false || hasPrivate(input)) return {procedure, userId, resumable: false}
 	return {procedure, input: structuredClone(input ?? {}), userId}
@@ -56,6 +62,11 @@ function shortNote(note) {
 
 function finished(row) {
 	return row.state === 'confirmed' || row.state === 'released'
+}
+
+function inherited(stored, row) {
+	if (!stored?.proposal || !holdsQueue(row)) return false
+	return !(row.steps ?? []).some((step) => step?.machineId === 'scratch')
 }
 
 function fromDisk(stored) {
@@ -92,15 +103,32 @@ export function createLedger({file}) {
 		return writing
 	}
 
+	async function saveOrUndo(undo) {
+		try {
+			await save()
+		} catch (error) {
+			undo()
+			throw error
+		}
+	}
+
 	async function load() {
 		const read = await readJsonState(file, {label: 'resource ledger'})
 		if (read.status === 'ok' && read.value && typeof read.value === 'object') {
+			const dropped = []
+			const jobs = (Array.isArray(read.value.jobs) ? read.value.jobs : []).map(fromDisk).filter((row, index) => {
+				if (!inherited(read.value.jobs[index], row)) return true
+				dropped.push({...row, state: 'released', note: INHERITED})
+				return false
+			})
+			const gone = new Set(dropped.map((row) => row.id))
 			state = {
-				promises: Array.isArray(read.value.promises) ? read.value.promises : [],
-				jobs: pruned(Array.isArray(read.value.jobs) ? read.value.jobs.map(fromDisk) : []),
+				promises: (Array.isArray(read.value.promises) ? read.value.promises : []).filter((row) => !gone.has(row?.jobId)),
+				jobs: pruned([...jobs, ...dropped]),
 			}
-			saved = serialize()
+			saved = dropped.length ? null : serialize()
 			writing = Promise.resolve()
+			if (dropped.length) await save()
 		}
 		return snapshot()
 	}
@@ -143,12 +171,23 @@ export function createLedger({file}) {
 		}
 		state.jobs.push(row)
 		promise(id, steps[0], facts)
-		await save()
+		await saveOrUndo(() => forget(row))
 		return structuredClone(row)
+	}
+
+	function forget(row) {
+		state.jobs = state.jobs.filter((other) => other !== row)
+		state.promises = state.promises.filter((promise) => promise.jobId !== row.id)
 	}
 
 	async function recordQueue(proposal, factsRevision, {manual = false, resume = null} = {}) {
 		const steps = stepsOf(proposal)
+		if (state.jobs.filter((row) => row.state === 'queued').length >= MAX_QUEUED) {
+			throw new RpcError('PRECONDITION_FAILED', `${MAX_QUEUED} requests are already waiting. Try again after some of them finish.`)
+		}
+		if (oversized(steps) || (resume && oversized(resume.input))) {
+			throw new RpcError('PRECONDITION_FAILED', 'This request is too large to wait in the queue. Try again when the work ahead of it finishes.')
+		}
 		const order = state.jobs.reduce((max, row) => Math.max(max, Number(row.queueOrder) || 0), 0) + 1
 		const row = {
 			id: randomBytes(8).toString('hex'),
@@ -162,7 +201,7 @@ export function createLedger({file}) {
 			...(resume ? {resume: resumeOf(resume)} : {}),
 		}
 		state.jobs.push(row)
-		await save()
+		await saveOrUndo(() => forget(row))
 		return structuredClone(row)
 	}
 
@@ -220,10 +259,17 @@ export function createLedger({file}) {
 	async function markRunning(id, {facts = null} = {}) {
 		const row = job(id)
 		if (!row) return null
+		const {state: before, resume} = row
+		const earlier = new Set(state.promises)
 		row.state = 'running'
 		delete row.resume
 		promise(id, row.steps?.[row.stepIndex] ?? row.steps?.[0], facts)
-		await save()
+		await saveOrUndo(() => {
+			if (row.state !== 'running') return
+			row.state = before
+			if (resume) row.resume = resume
+			state.promises = state.promises.filter((promise) => promise.jobId !== id || earlier.has(promise))
+		})
 		return structuredClone(row)
 	}
 

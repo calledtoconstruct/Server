@@ -151,7 +151,7 @@ function applyEndState(facts, ledger) {
 
 export function queueReason(ledger) {
 	return ahead(ledger).some((job) => job.state === 'unresolved')
-		? 'An earlier job needs the owner’s attention. This request can proceed only after that job is released.'
+		? 'An earlier job needs the owner’s attention. This request can proceed only after that job is released on Home or in Settings › More settings.'
 		: 'This request can proceed only after the jobs ahead of it complete.'
 }
 
@@ -164,8 +164,12 @@ export function evaluate(proposal, facts, ledger, buffers) {
 	const waiting = ahead(ledger)
 	if (waiting.length) {
 		const future = applyEndState(facts, ledger)
-		const end = walk(steps, future, {promises: stuckPromises(ledger)}, buffers)
-		if (!end.ok) return {verdict: 'reject', reasons: end.reasons, factsRevision: revision}
+		const stuck = stuckPromises(ledger)
+		const end = walk(steps, cloneFacts(future), {promises: stuck}, buffers)
+		if (!end.ok) {
+			const held = stuck.length > 0 && walk(steps, future, {promises: []}, buffers).ok
+			return {verdict: 'reject', reasons: held ? [...end.reasons, queueReason(ledger)] : end.reasons, factsRevision: revision}
+		}
 		const reasons = [queueReason(ledger)]
 		const blocked = interfering(steps, facts, ledger, buffers)
 		if (blocked.length) reasons.push(`It interferes with ${blocked.join(', ')}.`)
