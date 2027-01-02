@@ -265,3 +265,12 @@ test('a disk that stays slow eventually ends the wait', async (t) => {
 	await s.gate.finish(first)
 	await until(() => s.resource.ledger.job(jobId).state === 'released')
 })
+
+test('a timeout keeps a role that had no reading missing', async (t) => {
+	const s = await service(t)
+	s.world.answer = () => fresh({roles: {vms: null}})
+	await s.verdict(step(HOST, disk(1)))
+	s.world.answer = late
+	assert.match((await s.resource.evaluate(step(HOST, disk(1, 'vms')))).reasons[0], /disk is missing/)
+	assert.equal(await s.verdict(step(HOST, disk(1, 'apps'))), 'approve')
+})

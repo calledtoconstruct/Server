@@ -101,6 +101,7 @@ export async function createResourceService({dataDir, home, listAgents, callAgen
 	const buffers = createBuffers({file: join(dataDir, 'resource-buffers.json')})
 	const scratch = createScratch({file: join(dataDir, 'resource-scratch.json'), secretsFile: join(dataDir, 'resource-scratch-secret.json'), unmountNas, checkJoined})
 	const lastGood = new Map()
+	const located = new Map()
 	const ledger = createLedger({file: join(dataDir, 'resource-ledger.json')})
 	await buffers.load()
 	await scratch.load()
@@ -154,6 +155,7 @@ export async function createResourceService({dataDir, home, listAgents, callAgen
 			if (!disk && waiting.includes('disk')) disk = diskFromMetrics(id, await metricsOf(agent))
 			memory = remember(`${id}\0memory`, sizes(fresh.memory))
 			const given = fresh.roles && typeof fresh.roles === 'object' ? fresh.roles : {}
+			located.set(id, CLAIM_ROLES.filter((role) => waiting.includes(role) || Object.hasOwn(given, role)))
 			for (const role of CLAIM_ROLES) {
 				const key = `${id}\0${role}`
 				if (waiting.includes(role)) roles[role] = recall(key)
@@ -164,10 +166,7 @@ export async function createResourceService({dataDir, home, listAgents, callAgen
 			disk = late ? recall(`${id}\0disk`) : null
 			if (disk) {
 				memory = recall(`${id}\0memory`)
-				for (const role of CLAIM_ROLES) {
-					const kept = recall(`${id}\0${role}`)
-					if (kept) roles[role] = kept
-				}
+				for (const role of located.get(id) ?? []) roles[role] = recall(`${id}\0${role}`)
 			} else {
 				const metrics = await metricsOf(agent)
 				if (!metrics) return late ? SLOW : null
