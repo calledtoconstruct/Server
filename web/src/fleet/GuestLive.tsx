@@ -163,7 +163,7 @@ export function GuestLive({machine, onOpenStore, onOpenApp, onOpenDesktop, onOpe
 			canStorage && agent ? (
 				<>
 					<ExtraDisks disks={metrics?.disks} />
-					<StoragePage target={{agentId: agent.id, name: machine.name}} />
+					<StoragePage target={{agentId: agent.id, name: machine.name}} paceId={machine.id} />
 				</>
 			) : (
 				<p className="prose" style={{fontSize: 14.5}}>{storageSub}</p>

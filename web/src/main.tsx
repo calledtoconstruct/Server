@@ -7,6 +7,7 @@ import {App} from './App'
 const AddPage = lazy(() => import('./AddPage').then((m) => ({default: m.AddPage})))
 const addPage = location.pathname === '/add' || location.pathname === '/add/'
 import {ApiError} from './api'
+import {watchTransferStarts} from './transfers/useTransferJobs'
 import {Providers, applyPrefs, readPrefs, watchKeyboardViewport} from './ui'
 import './styles.css'
 
@@ -29,6 +30,7 @@ const client = new QueryClient({
 		},
 	},
 })
+watchTransferStarts(client)
 
 createRoot(document.getElementById('root')!).render(
 	<StrictMode>

@@ -4,9 +4,10 @@ import {useQuery, useQueryClient} from '@tanstack/react-query'
 import {query} from '../../api'
 import {nameProblemOf, TextField} from '../../containers/CreateContainerSheet'
 import {bytes as containerBytes, useContainerAction, useContainers, type Backup as ContainerBackupRow, type Container} from '../../containers/containerModel'
+import {usePacedInterval} from '../../data'
 import {SERVER_FLEET_ID} from '../../fleet/list'
 import {bytes, useConfirm, useToast} from '../../ui'
-import {useBackups, useMachineAction, useMachineDetails, when, type MachineDetails} from '../api'
+import {useBackups, useMachineAction, useMachineDetails, useRefreshBackupsWhenDone, when, type MachineDetails} from '../api'
 import {backupListView} from '../backupList'
 import {BackupsSection, containerBackupFooter, customizeOnDest, leftoverMoveStarted, PREVIOUS_OFFLINE, vmBackupDeleteBody, vmBackupFooter, type BackupDestination, type BackupNotice} from './BackupsSection'
 
@@ -26,7 +27,8 @@ function GuestBackupBody({d, hostId}: {d: MachineDetails; hostId?: string}) {
 	const qc = useQueryClient()
 	const backups = useBackups(d.id)
 	const backupRows = backupListView(backups)
-	const status = useQuery({queryKey: ['machines.backupStatus', d.id], queryFn: () => query<BackupPlaceStatus>('machines.backupStatus', {id: d.id}), refetchInterval: 15_000})
+	const statusPace = usePacedInterval(d.id, 'machines', 15_000)
+	const status = useQuery({queryKey: ['machines.backupStatus', d.id], queryFn: () => query<BackupPlaceStatus>('machines.backupStatus', {id: d.id}), refetchInterval: statusPace})
 	const destOffline = status.data?.destOffline === true
 	const hostGone = status.data?.hostGone === true
 	const refreshPlace = () => {
@@ -34,6 +36,7 @@ function GuestBackupBody({d, hostId}: {d: MachineDetails; hostId?: string}) {
 		void qc.invalidateQueries({queryKey: ['machines.backups', d.id]})
 	}
 	const running = d.tasks.find((t) => t.type === 'backup' && t.status === 'running')
+	useRefreshBackupsWhenDone(d.id, d.tasks)
 	const restore = async (backupId: string, name: string) => {
 		if (await confirm({title: 'Restore as a new machine?', body: `A new machine is made from this backup of ${name}. ${d.name} itself isn’t changed.`, confirm: 'Restore', icon: 'restore'}))
 			action.mutate({path: 'machines.restoreBackup', input: {backupId}, done: 'Restoring as a new machine'})

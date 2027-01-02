@@ -2,7 +2,7 @@ import {useId, useState, type CSSProperties, type ReactNode} from 'react'
 import {useQuery, useQueryClient} from '@tanstack/react-query'
 
 import {mutate, query, type DiskUsage} from '../api'
-import {useUser} from '../data'
+import {usePacedInterval, useUser} from '../data'
 import {FilterBar} from '../FilterBar'
 import {poweredOnText} from '../plural'
 import {queryProblem, useBrowserOnline} from '../connection'
@@ -185,7 +185,7 @@ function UnusedSpace({onDone, target}: {onDone: () => void; target: StorageTarge
 
 export type StorageTarget = 'host' | {agentId: string; name: string}
 
-export function StoragePage({onBack, target = 'host'}: {onBack?: () => void; target?: StorageTarget}) {
+export function StoragePage({onBack, target = 'host', paceId}: {onBack?: () => void; target?: StorageTarget; paceId?: string}) {
 	const qc = useQueryClient()
 	const toast = useToast()
 	const confirm = useConfirm()
@@ -204,7 +204,8 @@ export function StoragePage({onBack, target = 'host'}: {onBack?: () => void; tar
 
 	const status = useQuery({queryKey: [rpc('status'), args()], queryFn: () => query<{helperAvailable: boolean; zfsAvailable?: boolean}>(rpc('status'), args())})
 	const disksQ = useQuery({queryKey: [rpc('disks'), args()], queryFn: () => query<Drive[]>(rpc('disks'), args()), refetchInterval: 30_000})
-	const poolsQ = useQuery({queryKey: [rpc('pools'), args()], queryFn: () => query<Pool[]>(rpc('pools'), args()), refetchInterval: 10_000})
+	const poolsPace = usePacedInterval(paceId ?? (target === 'host' ? 'server' : target.agentId), 'charts', 10_000)
+	const poolsQ = useQuery({queryKey: [rpc('pools'), args()], queryFn: () => query<Pool[]>(rpc('pools'), args()), refetchInterval: poolsPace})
 	const importQ = useQuery({queryKey: [rpc('importable'), args()], queryFn: () => query<Importable[]>(rpc('importable'), args())})
 	const drives = disksQ.data ?? []
 	const pools = poolsQ.data ?? []

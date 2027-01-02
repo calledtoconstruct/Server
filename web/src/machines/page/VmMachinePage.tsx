@@ -4,7 +4,7 @@ import {useQuery, useQueryClient} from '@tanstack/react-query'
 import {mutate, query, type Machine, type PortForward, type UserApp} from '../../api'
 import {useDesktop} from '../../desktop/context'
 import {openMachineTerminal, openRemoteDesktop} from '../../desktop/openScreen'
-import {useBootstrap, useMachineTabs, useMachines} from '../../data'
+import {useBootstrap, useMachineTabs, useMachines, usePacedInterval} from '../../data'
 import {PollPaceControl} from '../../PollPaceControl'
 import {GuestClips} from '../../clips/GuestClips'
 import {GuestLive} from '../../fleet/GuestLive'
@@ -13,7 +13,7 @@ import {MoveGuestSheet} from '../../fleet/MoveGuestSheet'
 import {PinButton} from '../../fleet/PinButton'
 import {openStore} from '../../fleet/openStore'
 import {Icon} from '../../icons'
-import {shutdownTimeoutOf, useBackups, useMachineAction, useMachineDetails, when, type MachineDetails} from '../api'
+import {shutdownTimeoutOf, useBackups, useMachineAction, useMachineDetails, useRefreshBackupsWhenDone, when, type MachineDetails} from '../api'
 import {backupListView} from '../backupList'
 import {stopped} from '../panelKit'
 import {PORT_MAX, PORT_MIN, forwardAddMessage, forwardRemoveMessage, nextFreePort, takenPorts} from '../portForwardingState'
@@ -460,7 +460,8 @@ function VmBackups({d, hostId, folderBackups}: {d: MachineDetails; hostId?: stri
 	const qc = useQueryClient()
 	const backups = useBackups(d.id)
 	const backupRows = backupListView(backups)
-	const status = useQuery({queryKey: ['machines.backupStatus', d.id], queryFn: () => query<BackupPlaceStatus>('machines.backupStatus', {id: d.id}), refetchInterval: 15_000})
+	const statusPace = usePacedInterval(d.id, 'machines', 15_000)
+	const status = useQuery({queryKey: ['machines.backupStatus', d.id], queryFn: () => query<BackupPlaceStatus>('machines.backupStatus', {id: d.id}), refetchInterval: statusPace})
 	const destOffline = status.data?.destOffline === true
 	const hostGone = status.data?.hostGone === true
 	const refreshPlace = () => {
@@ -468,6 +469,7 @@ function VmBackups({d, hostId, folderBackups}: {d: MachineDetails; hostId?: stri
 		void qc.invalidateQueries({queryKey: ['machines.backups', d.id]})
 	}
 	const running = d.tasks.find((t) => t.type === 'backup' && t.status === 'running')
+	useRefreshBackupsWhenDone(d.id, d.tasks)
 	const restore = async (id: string, name: string) => {
 		if (await confirm({title: 'Restore as a new machine?', body: `A new machine is made from this backup of ${name}. ${d.name} itself isn’t changed.`, confirm: 'Restore', icon: 'restore'}))
 			action.mutate({path: 'machines.restoreBackup', input: {backupId: id}, done: 'Restoring as a new machine'})
