@@ -51,7 +51,7 @@ function recordingGate() {
 	return {gate, seen, state}
 }
 
-async function machinesEnv(t, {gate = recordingGate().gate, scratch = false} = {}) {
+async function machinesEnv(t, {gate = recordingGate().gate, scratch = false, bothOnPool = false} = {}) {
 	const root = await tempRoot(t)
 	const dataDir = join(root, 'data')
 	const base = join(dataDir, 'machines')
@@ -73,7 +73,11 @@ async function machinesEnv(t, {gate = recordingGate().gate, scratch = false} = {
 	for (const row of rows) await mkdir(join(vms, row.id), {recursive: true})
 	await writeFile(join(placed, 'aaaaaaaa', 'disk.qcow2'), 'One')
 	await symlink(join(placed, 'aaaaaaaa', 'disk.qcow2'), join(vms, 'aaaaaaaa', 'disk.qcow2'))
-	await writeFile(join(vms, 'bbbbbbbb', 'disk.qcow2'), 'Two')
+	if (bothOnPool) {
+		await mkdir(join(placed, 'bbbbbbbb'))
+		await writeFile(join(placed, 'bbbbbbbb', 'disk.qcow2'), 'Two')
+		await symlink(join(placed, 'bbbbbbbb', 'disk.qcow2'), join(vms, 'bbbbbbbb', 'disk.qcow2'))
+	} else await writeFile(join(vms, 'bbbbbbbb', 'disk.qcow2'), 'Two')
 	await writeFile(join(base, 'machines.json'), JSON.stringify({machines: rows}))
 	await writeFile(join(backups, BACKUP, 'machine.json'), JSON.stringify({format: 1, sourceId: 'gonevm01', createdAt: 1000, notes: '', live: false, disks: ['disk0'], machine: {id: 'gonevm01', name: 'Alpine', vmid: 100, osId: 'testos-amd64', cores: 1, memoryGb: 1, memoryMb: 1024, diskSizeGb: 1, layout: LAYOUT}}))
 	await writeFile(join(backups, BACKUP, 'disk0.qcow2'), 'disk')
@@ -209,6 +213,26 @@ test('an exchange refuses scratch on the same pool', async (t) => {
 	g.state.shares = true
 	await assert.rejects(env.call('machines.exchange', SWAP), {code: 'PRECONDITION_FAILED', message: /same pool/})
 	assert.equal(g.seen.held.length, 1)
+})
+
+test('an exchange compares scratch with the pool of its working copies', async (t) => {
+	const g = recordingGate()
+	g.state.rejectPlain = true
+	let resource
+	let scratchPool = '/dev/root'
+	const gate = {...g.gate, scratchSharesPool: (proposal) => resource.gate.scratchSharesPool(proposal)}
+	const env = await machinesEnv(t, {gate, scratch: true, bothOnPool: true})
+	const scratch = join(env.root, 'scratch')
+	resource = await createResourceService({dataDir: join(env.root, 'data'), home: env.root, unmountNas: async () => {}, readMounts: async () => `/dev/root / ext4 rw 0 0\n/dev/pool ${env.pool} btrfs rw 0 0\n${scratchPool} ${scratch} ext4 rw 0 0\n`})
+	t.after(() => resource.requests.close())
+	await resource.scratch.set({kind: 'server', path: scratch})
+	for (const pool of ['/dev/root', '/dev/pool']) {
+		scratchPool = pool
+		await assert.rejects(env.call('machines.exchange', SWAP), {code: 'PRECONDITION_FAILED', message: /same pool/}, pool)
+	}
+	assert.equal(g.seen.held.length, 0)
+	scratchPool = '/dev/other'
+	assert.equal((await held(env, g, 'machines.exchange', SWAP)).steps[0].operation, 'scratch.write')
 })
 
 test('a create on a pool is judged by that pool', async (t) => {

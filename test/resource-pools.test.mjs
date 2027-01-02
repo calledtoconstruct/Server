@@ -311,3 +311,13 @@ test('an exchange through scratch is refused on the same pool', async (t) => {
 	const apart = await gateFor(t, world('server:a'))
 	assert.equal(await apart.gate.scratchSharesPool({steps: built.steps}), false)
 })
+
+test('an exchange through scratch is refused on the pool of its working copies', async (t) => {
+	const where = {guestBytes: 100, firstAt: '/1', secondAt: '/2', copyAt: '/m'}
+	const steps = [...claims.likeKindClaims({...where, scratch: false, free: {server: Infinity}}).steps, ...claims.likeKindClaims(where).steps]
+	const world = (pool) => factsOf(machine('server', reading(500, 'server:a'), {'/m': reading(500, 'server:m'), '/1': reading(500, 'server:p'), '/2': reading(500, 'server:q')}), machine('scratch', reading(900, pool)))
+	for (const [pool, shared] of [['server:m', true], ['server:p', true], ['server:q', true], ['server:a', false]]) {
+		const {gate} = await gateFor(t, world(pool))
+		assert.equal(await gate.scratchSharesPool({steps}), shared, pool)
+	}
+})

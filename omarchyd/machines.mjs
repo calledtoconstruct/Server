@@ -7196,7 +7196,7 @@ function domainXml(m, kvm, uuid = '') {
 				built = claimsWith(true, 0)
 				if (built.refused) throw new RpcError('PRECONDITION_FAILED', built.reason)
 			}
-			if ((built.steps ?? []).some((step) => step.machineId === 'scratch') && await resourceGate.scratchSharesPool?.({steps: built.steps})) {
+			if ((built.steps ?? []).some((step) => step.machineId === 'scratch') && await resourceGate.scratchSharesPool?.({steps: [...(claimsWith(false, Infinity).steps ?? []), ...built.steps]})) {
 				throw new RpcError('PRECONDITION_FAILED', 'Scratch is on the same pool as the machine being cleared.')
 			}
 		}

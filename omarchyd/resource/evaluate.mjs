@@ -180,7 +180,7 @@ const diskRows = (steps, pick) => steps.flatMap((step) => (pick(step) ?? []).fil
 
 function relieved(steps, short) {
 	const copied = diskRows(steps.filter((step) => step?.operation === 'guest.move.copy'), (step) => step.claims)
-	if (copied.length) return copied
+	if (copied.length) return [...copied, ...diskRows(steps.filter((step) => step?.operation === 'guest.clear'), (step) => step.releases)]
 	if (short?.claim.resource === 'disk') return [short]
 	const own = steps.filter((step) => step && step.machineId !== 'scratch')
 	const cleared = diskRows(own, (step) => step.releases)
