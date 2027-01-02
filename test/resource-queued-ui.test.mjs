@@ -18,7 +18,7 @@ function answer(data, status = 200) {
 }
 
 const STUBS = {
-	react: 'export const createContext = () => ({}); export const useContext = () => null; export const useCallback = (f) => f; export const useMemo = (f) => f(); export const useSyncExternalStore = () => null',
+	react: 'export const createContext = () => ({}); export const useContext = () => null; export const useCallback = (f) => f; export const useMemo = (f) => f(); export const useSyncExternalStore = () => null; export const useEffect = () => {}; export const useRef = (current) => ({current})',
 	'@tanstack/react-query': 'export const useMutation = (options) => options; export const useQuery = (options) => options; export const useQueryClient = () => ({invalidateQueries() {}, setQueryData() { globalThis.queuedUi.added = true }})',
 	ui: 'export const useToast = () => (text, error) => globalThis.queuedUi.toasts.push({text, error: Boolean(error)}); export const isAppBusy = () => false',
 }
