@@ -74,7 +74,7 @@ export function appMoveClaims({appBytes, folders = [], sourceId = 'server', dest
 		written.set(at, (written.get(at) ?? 0) + Number(folder.bytes))
 	}
 	const relayed = sourceId !== 'server' && destId !== 'server'
-	const staged = staging > 0 && destId === 'server' && sourceId !== 'server' ? [disk(staging, stageAt || destAt)] : []
+	const staged = staging > 0 && !(sourceId === 'server' && destId === 'server') ? [disk(staging, stageAt || destAt)] : []
 	return {
 		steps: [
 			step(sourceId, [disk(size + staging, copyAt || sourceAt)]),
