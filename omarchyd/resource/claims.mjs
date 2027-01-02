@@ -68,11 +68,6 @@ export function installClaims({imageBytes}) {
 	return {claims: [disk(imageBytes)]}
 }
 
-export function scratchWorkDir(place) {
-	if (place?.kind === 'server' && typeof place.path === 'string' && place.path.startsWith('/')) return place.path
-	return null
-}
-
 function scratchReady(scratch, destPool) {
 	return scratch && scratch.kind && scratch.kind !== 'none' && (!scratch.pool || !destPool || scratch.pool !== destPool)
 }

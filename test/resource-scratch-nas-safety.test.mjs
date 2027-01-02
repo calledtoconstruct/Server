@@ -214,14 +214,12 @@ test('scanning NAS scratch uses a fresh private auth file and removes it', async
 	assert.deepEqual(await authFiles(f.dataDir), [])
 })
 
-test('publishing to NAS scratch leaves no auth file behind', async (t) => {
+test('an SMB command on NAS scratch leaves no auth file behind', async (t) => {
 	const dataDir = await tempDir(t)
-	const localPath = join(dataDir, 'guest.qcow2')
-	await writeFile(localPath, 'disk')
 	const rec = smbRecorder()
-	await files.publishScratchFile({place, password: 'p', localPath, dataDir, run: rec.run})
+	await files.runScratchSmb({place, password: 'p', command: 'du', dataDir, run: rec.run})
 	const broken = smbRecorder({fail: true})
-	await assert.rejects(files.publishScratchFile({place, password: 'p', localPath, dataDir, run: broken.run}), /failed/)
+	await assert.rejects(files.runScratchSmb({place, password: 'p', command: 'du', dataDir, run: broken.run}), /failed/)
 	assert.match(basename(rec.seen[0].auth), /^resource-scratch-smb-auth-/)
 	assert.deepEqual(await authFiles(dataDir), [])
 })

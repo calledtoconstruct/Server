@@ -52,10 +52,7 @@ function walk(steps, facts, ledger, buffers) {
 				reasons.push(`${label}: ${resource} is short`)
 				return {ok: false, reasons}
 			}
-		}
-		for (const claim of step.claims ?? []) {
-			const reading = machine.resources[claim.resource]
-			reading.free -= Number(claim.amount) || 0
+			reading.free -= amount
 		}
 		for (const release of step.releases ?? []) {
 			const reading = machine.resources?.[release.resource]

@@ -1,7 +1,6 @@
 import {RpcError} from '../rpc.mjs'
 
 export function createGate({facts, ledger, commit, evaluateOnly}) {
-	const resumes = new Map()
 	const waiters = new Map()
 
 	function proposalOf(input) {
@@ -49,7 +48,7 @@ export function createGate({facts, ledger, commit, evaluateOnly}) {
 	}
 
 	function advanceLedger() {
-		const snap = ledger.snapshot()
+		const snap = ledger.unfinished()
 		return {
 			promises: snap.promises,
 			jobs: snap.jobs.filter((job) => job.state === 'running' || job.state === 'unresolved'),
@@ -61,42 +60,23 @@ export function createGate({facts, ledger, commit, evaluateOnly}) {
 		return {...chosen.verdict, steps: chosen.proposal.steps ?? [chosen.proposal], usesScratch: chosen.useScratch}
 	}
 
-	async function hold(input, resume) {
+	async function hold(input) {
 		const chosen = await choose(input)
 		const proposal = chosen.proposal
-		const result = await commit(proposal)
+		let turn = null
+		const onQueue = (jobId) => {
+			turn = new Promise((resolve, reject) => {
+				waiters.set(jobId, {resolve, reject})
+			})
+			turn.catch(() => {})
+		}
+		const result = await commit(proposal, {onQueue})
 		if (result.verdict === 'reject') throw new RpcError('PRECONDITION_FAILED', result.reasons.join(' '))
 		if (result.verdict === 'queue') {
-			if (resume) resumes.set(result.jobId, resume)
-			await new Promise((resolve, reject) => {
-				waiters.set(result.jobId, {resolve, reject})
-			})
-			return result.jobId
+			if (!turn) onQueue(result.jobId)
+			await turn
 		}
 		return result.jobId
-	}
-
-	async function perform(input, resume) {
-		const chosen = await choose(input)
-		const proposal = chosen.proposal
-		const result = await commit(proposal)
-		if (result.verdict === 'reject') throw new RpcError('PRECONDITION_FAILED', result.reasons.join(' '))
-		if (result.verdict === 'approve') {
-			try {
-				return await resume()
-			} finally {
-				await finish(result.jobId)
-			}
-		}
-		return new Promise((resolve, reject) => {
-			resumes.set(result.jobId, async () => {
-				try {
-					resolve(await resume())
-				} catch (error) {
-					reject(error)
-				}
-			})
-		})
 	}
 
 	async function finish(jobId) {
@@ -106,46 +86,35 @@ export function createGate({facts, ledger, commit, evaluateOnly}) {
 	}
 
 	async function drain() {
-		if (ledger.running()) return
-		const next = ledger.nextQueued()
-		if (!next) return
-		await facts.scanAll()
-		const verdict = evaluateOnly(next.proposal, advanceLedger())
-		const waiter = waiters.get(next.id)
-		if (verdict.verdict !== 'approve') {
-			await ledger.release(next.id)
-			if (waiter) {
-				waiters.delete(next.id)
-				resumes.delete(next.id)
-				waiter.reject(new RpcError('PRECONDITION_FAILED', verdict.reasons.join(' ')))
-			} else {
-				resumes.delete(next.id)
+		if (commit?.locked) return commit.locked(drainNow)
+		return drainNow()
+	}
+
+	async function drainNow() {
+		while (!ledger.running()) {
+			const next = ledger.nextQueued()
+			if (!next) return
+			await facts.scanAll()
+			const verdict = evaluateOnly({steps: next.steps}, advanceLedger())
+			const waiter = waiters.get(next.id)
+			if (verdict.verdict !== 'approve') {
+				await ledger.release(next.id)
+				if (waiter) {
+					waiters.delete(next.id)
+					waiter.reject(new RpcError('PRECONDITION_FAILED', verdict.reasons.join(' ')))
+				}
+				continue
 			}
-			await drain()
-			return
-		}
-		await ledger.markRunning(next.id)
-		waiters.delete(next.id)
-		const resume = resumes.get(next.id)
-		resumes.delete(next.id)
-		if (waiter) {
+			if (!waiter) {
+				await ledger.release(next.id)
+				continue
+			}
+			await ledger.markRunning(next.id)
+			waiters.delete(next.id)
 			waiter.resolve()
 			return
 		}
-		if (!resume) {
-			await ledger.release(next.id)
-			await drain()
-			return
-		}
-		try {
-			await resume()
-			await ledger.confirm(next.id)
-		} catch {
-			await ledger.markUnresolved(next.id)
-			return
-		}
-		await drain()
 	}
 
-	return {preview, hold, perform, finish, drain, usesScratch}
+	return {preview, hold, finish, drain, usesScratch}
 }

@@ -1,7 +1,7 @@
 import {execFile, spawn} from 'node:child_process'
 import {randomBytes} from 'node:crypto'
 import {createReadStream, createWriteStream} from 'node:fs'
-import {lstat, mkdir, open, readdir, readFile, realpath, rename, rm, stat} from 'node:fs/promises'
+import {lstat, mkdir, open, readdir, readFile, realpath, rename, rm} from 'node:fs/promises'
 import {basename, join} from 'node:path'
 import {promisify} from 'node:util'
 
@@ -262,30 +262,6 @@ export async function openScratchWork({place, guest, password, dataDir, connecto
 	return null
 }
 
-export async function publishScratchFile({place, password, localPath, name, dataDir, putJoined, run}) {
-	if (!place || place.kind === 'none' || place.kind === 'server') return localPath
-	const file = name || basename(localPath)
-	if (place.kind === 'nas') {
-		const remote = place.folder ? `${place.folder}/${file}` : file
-		await runScratchSmb({place, password, dataDir, command: `put ${localPath} ${remote}`, run})
-		return remote
-	}
-	if (place.kind === 'joined') {
-		const work = joinedScratch({place, connector: {call: async (_id, verb, args) => {
-			if (verb !== 'scratch-write') throw new Error(verb)
-			await putJoined(place.computerId, join(place.path, args.name), Buffer.from(String(args.data ?? ''), 'base64'))
-			return {ok: true}
-		}}})
-		await work.putFile(file, localPath)
-		return join(place.path, file)
-	}
-	return localPath
-}
-
-export async function ensureScratchDir(place) {
-	if (place?.kind === 'server' && place.path) await mkdir(place.path, {recursive: true, mode: 0o700})
-}
-
 export async function deleteScratchFile({place, password, name, dataDir, dropJoined, mountNas, run}) {
 	if (!place || place.kind === 'none' || place.kind === 'server' || !name) return
 	if (place.kind === 'nas') {
@@ -307,12 +283,4 @@ export async function copyAcross(from, to) {
 		output.on('finish', resolve)
 		input.pipe(output)
 	})
-}
-
-export async function removeLocal(path) {
-	await rm(path, {force: true}).catch(() => {})
-}
-
-export async function fileSize(path) {
-	return (await stat(path)).size
 }

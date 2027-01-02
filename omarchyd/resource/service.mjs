@@ -90,7 +90,7 @@ export async function createResourceService({dataDir, home, listAgents, unmountN
 		return facts.snapshot()
 	}
 	await recoverLedger({ledger, lookup: async () => ({found: false})})
-	for (const job of ledger.snapshot().jobs) {
+	for (const job of ledger.unfinished().jobs) {
 		if (job.state === 'queued' || job.state === 'running' || job.state === 'committed') await ledger.release(job.id)
 	}
 	const commit = createCommit({
@@ -105,12 +105,12 @@ export async function createResourceService({dataDir, home, listAgents, unmountN
 		facts,
 		ledger,
 		commit,
-		evaluateOnly: (proposal, ledgerSnap) => evaluate(proposal, facts.snapshot(), ledgerSnap ?? ledger.snapshot(), buffers.snapshot()),
+		evaluateOnly: (proposal, ledgerSnap) => evaluate(proposal, facts.snapshot(), ledgerSnap ?? ledger.unfinished(), buffers.snapshot()),
 	})
 
 	async function evaluateProposal(proposal) {
 		await facts.scanAll()
-		return evaluate(proposal, facts.snapshot(), ledger.snapshot(), buffers.snapshot())
+		return evaluate(proposal, facts.snapshot(), ledger.unfinished(), buffers.snapshot())
 	}
 
 	return {
@@ -136,7 +136,7 @@ export async function createResourceService({dataDir, home, listAgents, unmountN
 			'resource.scratch.get': {kind: 'query', run: () => scratch.get()},
 			'resource.scratch.set': {kind: 'mutation', run: (input) => scratch.set(input ?? {})},
 			'resource.scratch.clear': {kind: 'mutation', run: () => {
-				const held = ledger.snapshot().jobs.some((job) => (job.state === 'running' || job.state === 'queued' || job.state === 'unresolved' || job.state === 'committed') && (job.steps ?? []).some((step) => step.machineId === 'scratch'))
+				const held = ledger.unfinished().jobs.some((job) => (job.state === 'running' || job.state === 'queued' || job.state === 'unresolved' || job.state === 'committed') && (job.steps ?? []).some((step) => step.machineId === 'scratch'))
 				if (held) throw new RpcError('PRECONDITION_FAILED', 'Scratch stays until the job that holds the only copy finishes.')
 				return scratch.clear()
 			}},

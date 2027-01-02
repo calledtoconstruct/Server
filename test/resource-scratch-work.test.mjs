@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import {test} from 'node:test'
 
-import {createWorkClaims, moveWorkClaims, scratchWorkDir} from '../omarchyd/resource/claims.mjs'
+import {createWorkClaims, moveWorkClaims} from '../omarchyd/resource/claims.mjs'
 
 test('scratch claims the working copy only when that step needs it', () => {
 	const unused = createWorkClaims({
@@ -40,8 +40,6 @@ test('scratch claims the working copy only when that step needs it', () => {
 	const joined = moveWorkClaims({guestBytes: 1000, sourceId: 'server', destId: 'other', scratch: {kind: 'joined', pool: 'joined-pool'}, sourcePool: 'server-pool', needed: true, copies: 2})
 	assert.equal(joined.steps.find((step) => step.operation === 'scratch.write').claims[0].amount, 2000)
 	assert.equal(joined.steps.find((step) => step.operation === 'guest.move.write').claims[0].amount, 1000)
-	assert.equal(scratchWorkDir({kind: 'server', path: '/scratch'}), '/scratch')
-	assert.equal(scratchWorkDir({kind: 'none'}), null)
 
 	const sameSize = createWorkClaims({
 		img: {sizeMb: 10 * 1024},

@@ -191,7 +191,7 @@ async function containersEnv(t, gate) {
 	return {containers, backups, scratch, exported, call: (name, input) => containers.procedures[name].run(input)}
 }
 
-async function appsEnv(t, gate, {install = async () => {}} = {}) {
+async function appsEnv(t, gate) {
 	const root = await tempRoot(t)
 	const apps = createApps({
 		dataDir: join(root, 'data'),
@@ -204,7 +204,7 @@ async function appsEnv(t, gate, {install = async () => {}} = {}) {
 		systemApps: {
 			listings: () => [{id: 'sys', name: 'Sys', system: true, version: '1'}],
 			permissions: () => [],
-			install,
+			install: async () => {},
 			liveState: async () => 'running',
 			uninstall: async () => {},
 			close: () => {},
@@ -302,24 +302,6 @@ test('apps.install keeps its lock and finishes only its own job', async (t) => {
 		assertGatedOnce(seen)
 	} finally {
 		release()
-		env.apps.close()
-	}
-})
-
-test('an internal apps.install resume skips the gate and waits for the install', async (t) => {
-	const {gate, seen} = recordingGate({reject: true})
-	let installed = false
-	const env = await appsEnv(t, gate, {
-		install: async () => {
-			await wait(50)
-			installed = true
-		},
-	})
-	try {
-		assert.equal(await env.call(withInternal({appId: 'sys'}, {resourceResume: true})), true)
-		assert.equal(installed, true)
-		assert.deepEqual(seen.held, [])
-	} finally {
 		env.apps.close()
 	}
 })

@@ -1,6 +1,5 @@
 export async function recoverLedger({ledger, lookup}) {
-	await ledger.load()
-	const snap = ledger.snapshot()
+	const snap = await ledger.load()
 	for (const job of snap.jobs) {
 		if (job.state !== 'running' && job.state !== 'committed') continue
 		let answer = null

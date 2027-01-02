@@ -137,3 +137,25 @@ test('a stale facts revision is rejected', () => {
 	assert.equal(verdict.verdict, 'reject')
 	assert.match(verdict.reasons.join(' '), /revision|stale/)
 })
+
+function claims(...amounts) {
+	return {operation: 'vm.create', machineId: 'server', claims: amounts.map((amount) => ({resource: 'disk', amount})), releases: []}
+}
+
+test('claims on one resource in the same step are added up', () => {
+	const small = {disk: {fixed: 10}}
+	const over = evaluate(claims(80, 80), facts(100), {promises: [], jobs: []}, small)
+	assert.equal(over.verdict, 'reject')
+	assert.match(over.reasons.join(' '), /step 1 vm\.create: disk is short/)
+	assert.equal(evaluate(claims(50, 40), facts(100), {promises: [], jobs: []}, small).verdict, 'approve')
+	assert.equal(evaluate(claims(50, 41), facts(100), {promises: [], jobs: []}, small).verdict, 'reject')
+})
+
+test('claims in one step are counted once for later steps and in the queue', () => {
+	const small = {disk: {fixed: 10}}
+	const sequence = {steps: [claims(30, 20), claims(40)]}
+	assert.equal(evaluate(sequence, facts(100), {promises: [], jobs: []}, small).verdict, 'approve')
+	const ledger = {promises: [], jobs: [{id: 'job-1', state: 'running', stepIndex: 0, steps: [claims(10)]}]}
+	assert.equal(evaluate(claims(50, 40), facts(100), ledger, small).verdict, 'reject')
+	assert.equal(evaluate(claims(50, 30), facts(100), ledger, small).verdict, 'queue')
+})

@@ -1071,7 +1071,7 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 			const memory = {resource: 'memory', amount: (Number(input.memoryMiB) || 1024) * 1024 ** 2}
 			const imageClaim = !(image.startsWith('template:') || nixos) && built.claims?.[0]
 			const proposal = containerCreateProposal({built, memory, hostId, imageClaim})
-			const job = await resourceGate.hold(proposal, () => create(withInternal(input, {resourceResume: true}), ctx))
+			const job = await resourceGate.hold(proposal)
 			try {
 				return await create(withInternal(input, {resourceResume: true}), ctx)
 			} finally {
@@ -1125,14 +1125,14 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 		}
 		if (lanIdentity) await assertLanIdentityCreate(n)
 		let resourceJob = null
-		if (resourceGate && !internalOf(input).resourceResume) {
+		if (resourceGate) {
 			const lib = await images({all: true})
 			const hit = lib.flatMap((row) => row.releases ?? []).find((row) => row.alias === image)
 			const built = containerCreateClaims({diskGiB, imageSize: hit?.size ?? 0, cached: image.startsWith('template:') || nixos})
 			const memory = {resource: 'memory', amount: (Number(input.memoryMiB) || 1024) * 1024 ** 2}
 			const imageClaim = !(image.startsWith('template:') || nixos) && built.claims?.[0]
 			const proposal = containerCreateProposal({built, memory, hostId: 'server', imageClaim})
-			resourceJob = await resourceGate.hold(proposal, () => create(withInternal(input, {resourceResume: true}), ctx))
+			resourceJob = await resourceGate.hold(proposal)
 		}
 		try {
 		if (nixos) {
@@ -1217,7 +1217,7 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 		if (verb === 'start' && resourceGate && !internalOf(input).resourceResume) {
 			const row = (await list()).find((c) => c.name === n && (c.hostId || 'server') === hostId)
 			const memoryMb = Number(row?.memoryMiB ?? row?.memoryMb) || 1024
-			const job = await resourceGate.hold({operation: 'container.start', machineId: hostId, ...startClaims({memoryMb})}, () => power(verb)(withInternal(input, {resourceResume: true})))
+			const job = await resourceGate.hold({operation: 'container.start', machineId: hostId, ...startClaims({memoryMb})})
 			try {
 				return await power(verb)(withInternal(input, {resourceResume: true}))
 			} finally {
@@ -1475,7 +1475,7 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 			const have = /^([0-9.]+)/.exec(String(row?.disk ?? ''))
 			const currentGb = have ? Number(have[1]) : 0
 			if (Number(input.diskGiB) > currentGb) {
-				const job = await resourceGate.hold({operation: 'container.resize', machineId: hostId, ...resizeClaims({currentGb, nextGb: Number(input.diskGiB)})}, () => setResources(withInternal(input, {resourceResume: true})))
+				const job = await resourceGate.hold({operation: 'container.resize', machineId: hostId, ...resizeClaims({currentGb, nextGb: Number(input.diskGiB)})})
 				try {
 					return await setResources(withInternal(input, {resourceResume: true}))
 				} finally {
@@ -1757,7 +1757,7 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 		if (resourceGate && !internalOf(input).resourceResume) {
 			const row = (await list()).find((c) => c.name === n && (c.hostId || 'server') === hostId)
 			const usedBytes = containerBytes(row) || 1024 ** 3
-			const job = await resourceGate.hold({operation: 'container.backup', machineId: hostId, ...backupClaims({usedBytes, running: String(row?.status ?? '').toLowerCase() === 'running'})}, () => backup(withInternal(input, {resourceResume: true}), ctx))
+			const job = await resourceGate.hold({operation: 'container.backup', machineId: hostId, ...backupClaims({usedBytes, running: String(row?.status ?? '').toLowerCase() === 'running'})})
 			return backup(withInternal(input, {resourceResume: true, resourceJob: job}), ctx)
 		}
 		const {resourceJob} = internalOf(input)
@@ -1962,7 +1962,7 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 					size = 0
 				}
 			}
-			const job = await resourceGate.hold({operation: 'container.restore', machineId: 'server', ...restoreClaims({backupBytes: size, hostCopy: false})}, () => restoreBackup(withInternal(input, {resourceResume: true}), ctx))
+			const job = await resourceGate.hold({operation: 'container.restore', machineId: 'server', ...restoreClaims({backupBytes: size, hostCopy: false})})
 			try {
 				const started = await restoreBackup(withInternal(input, {resourceResume: true, resourceJob: job}), ctx)
 				return started
@@ -4674,7 +4674,7 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 			if (mode === 'offline' && !preview.offline.ok) throw new RpcError('PRECONDITION_FAILED', preview.offline.warnings[0] || 'That computer can’t take this container')
 		if (resourceGate && !internal.resourceResume && !internal.resourceSequence) {
 			const row = (await list()).find((c) => c.name === n)
-			resourceJob = await resourceGate.hold(containerMoveProposal({guestBytes: containerBytes(row), sourceId: source === 'server' ? 'server' : source, destId: dest === 'server' ? 'server' : dest}), () => move(withInternal(input, {resourceResume: true}), ctx))
+			resourceJob = await resourceGate.hold(containerMoveProposal({guestBytes: containerBytes(row), sourceId: source === 'server' ? 'server' : source, destId: dest === 'server' ? 'server' : dest}))
 		}
 			if ((choice === 'start' || choice === 'copy' || choice === 'relocate') && preview.lent?.length && preview.storage?.ready !== true) {
 				const reason = preview.storage?.rows?.find((row) => row.reason)?.reason
