@@ -7,7 +7,7 @@ import {bytes as containerBytes, useContainerAction, useContainers, type Backup 
 import {usePacedInterval} from '../../data'
 import {SERVER_FLEET_ID} from '../../fleet/list'
 import {bytes, useConfirm, useToast} from '../../ui'
-import {useBackups, useMachineAction, useMachineDetails, when, type MachineDetails} from '../api'
+import {useBackups, useMachineAction, useMachineDetails, useRefreshBackupsWhenDone, when, type MachineDetails} from '../api'
 import {backupListView} from '../backupList'
 import {BackupsSection, containerBackupFooter, customizeOnDest, leftoverMoveStarted, PREVIOUS_OFFLINE, vmBackupDeleteBody, vmBackupFooter, type BackupDestination, type BackupNotice} from './BackupsSection'
 
@@ -36,6 +36,7 @@ function GuestBackupBody({d, hostId}: {d: MachineDetails; hostId?: string}) {
 		void qc.invalidateQueries({queryKey: ['machines.backups', d.id]})
 	}
 	const running = d.tasks.find((t) => t.type === 'backup' && t.status === 'running')
+	useRefreshBackupsWhenDone(d.id, !!running)
 	const restore = async (backupId: string, name: string) => {
 		if (await confirm({title: 'Restore as a new machine?', body: `A new machine is made from this backup of ${name}. ${d.name} itself isn’t changed.`, confirm: 'Restore', icon: 'restore'}))
 			action.mutate({path: 'machines.restoreBackup', input: {backupId}, done: 'Restoring as a new machine'})

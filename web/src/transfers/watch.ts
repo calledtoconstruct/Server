@@ -1,3 +1,5 @@
+import type {QueryClient} from '@tanstack/react-query'
+
 import {TRANSFER_BUSY_MS} from '../pollInterval.ts'
 
 export const TRANSFER_GRACE_MS = 6_000
@@ -24,7 +26,13 @@ const STARTERS = new Set([
 
 export const startsTransfer = (path: string) => STARTERS.has(path)
 
-export function createTransferWatch(refresh: () => void) {
+export const TRANSFERS_KEY = ['transfers.list']
+
+export function refreshTransfers(client: QueryClient | null, tick: boolean) {
+	void client?.invalidateQueries({queryKey: TRANSFERS_KEY}, {cancelRefetch: !tick})
+}
+
+export function createTransferWatch(refresh: (tick: boolean) => void, hidden: () => boolean = () => false) {
 	let waiting = 0
 	let busyUntil = 0
 	let timer: ReturnType<typeof setInterval> | undefined
@@ -33,7 +41,9 @@ export function createTransferWatch(refresh: () => void) {
 		begin(path: string) {
 			if (!startsTransfer(path)) return () => {}
 			waiting++
-			timer ??= setInterval(refresh, TRANSFER_BUSY_MS)
+			timer ??= setInterval(() => {
+				if (!hidden()) refresh(true)
+			}, TRANSFER_BUSY_MS)
 			return () => {
 				waiting--
 				if (!waiting) {
@@ -41,7 +51,7 @@ export function createTransferWatch(refresh: () => void) {
 					timer = undefined
 				}
 				busyUntil = Date.now() + TRANSFER_GRACE_MS
-				refresh()
+				refresh(false)
 			}
 		},
 	}

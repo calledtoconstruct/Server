@@ -1,8 +1,10 @@
+import {useEffect, useRef} from 'react'
 import {useMutation, useQuery, useQueryClient} from '@tanstack/react-query'
 
 import {mutate, query, type PortForward} from '../api'
 import {usePacedInterval, usePaceInterval} from '../data'
 import {useToast} from '../ui'
+import {backupEnded} from './backupList'
 import {fetchStats, statsQueryKey} from './statsQuery'
 
 export type Drive = {
@@ -105,6 +107,15 @@ export const useStats = (id: string | null, enabled = true) => {
 export const useBackups = (id?: string | null) => {
 	const refetchInterval = usePacedInterval(id || 'list', 'machines', 15_000)
 	return useQuery({queryKey: ['machines.backups', id ?? 'all'], queryFn: () => query<Backup[]>('machines.backups', id ? {id} : {}), refetchInterval})
+}
+
+export function useRefreshBackupsWhenDone(id: string, running: boolean) {
+	const qc = useQueryClient()
+	const wasRunning = useRef(running)
+	useEffect(() => {
+		if (backupEnded(wasRunning.current, running)) void qc.invalidateQueries({queryKey: ['machines.backups', id]})
+		wasRunning.current = running
+	}, [id, running, qc])
 }
 
 export function useMachineAction() {

@@ -111,3 +111,48 @@ test('the slowed queries use the paced helpers', async () => {
 	assert.doesNotMatch(storage, /rpc\('pools'\).*refetchInterval: 10_000/)
 	assert.match(storage, /usePacedInterval\(/)
 })
+
+test('in-flight ticks wait for a slow list and pause in a hidden tab', async (t) => {
+	const {QueryClient, QueryObserver} = await import('@tanstack/react-query')
+	const {refreshTransfers} = await import('../web/src/transfers/watch.ts')
+	t.mock.timers.enable({apis: ['setInterval', 'Date']})
+	const client = new QueryClient({defaultOptions: {queries: {retry: false, gcTime: Infinity}}})
+	t.after(() => client.clear())
+	const pending = []
+	const observer = new QueryObserver(client, {queryKey: ['transfers.list'], queryFn: () => new Promise((r) => pending.push(r)), initialData: [], staleTime: Infinity})
+	t.after(observer.subscribe(() => {}))
+	let hidden = false
+	const watch = createTransferWatch((tick) => refreshTransfers(client, tick), () => hidden)
+	const end = watch.begin('apps.move')
+	t.mock.timers.tick(TRANSFER_BUSY_MS * 3)
+	assert.equal(pending.length, 1)
+	pending[0]([{state: 'running'}])
+	await new Promise((r) => setImmediate(r))
+	assert.deepEqual(client.getQueryData(['transfers.list']), [{state: 'running'}])
+
+	hidden = true
+	t.mock.timers.tick(TRANSFER_BUSY_MS * 3)
+	assert.equal(pending.length, 1)
+	hidden = false
+	t.mock.timers.tick(TRANSFER_BUSY_MS)
+	assert.equal(pending.length, 2)
+	end()
+	assert.equal(pending.length, 3)
+	pending[2]([])
+})
+
+test('storage inside a virtual machine follows that machine’s pace', async () => {
+	const read = (p) => readFile(new URL(`../web/src/${p}`, import.meta.url), 'utf8')
+	assert.match(await read('fleet/GuestLive.tsx'), /<StoragePage [^>]*paceId=\{machine\.id\}/)
+	assert.match(await read('screens/Storage.tsx'), /usePacedInterval\(paceId \?\? /)
+})
+
+test('the backup list refreshes when a running backup ends', async () => {
+	const {backupEnded} = await import('../web/src/machines/backupList.ts')
+	assert.equal(backupEnded(true, false), true)
+	for (const [was, now] of [[false, false], [false, true], [true, true]]) assert.equal(backupEnded(was, now), false)
+	const api = await readFile(new URL('../web/src/machines/api.ts', import.meta.url), 'utf8')
+	assert.match(api, /backupEnded\([^\n]*invalidateQueries\(\{queryKey: \['machines\.backups', id\]\}\)/)
+	for (const p of ['guestBackupCards.tsx', 'VmMachinePage.tsx'])
+		assert.match(await readFile(new URL(`../web/src/machines/page/${p}`, import.meta.url), 'utf8'), /useRefreshBackupsWhenDone\(d\.id, !!running\)/, p)
+})

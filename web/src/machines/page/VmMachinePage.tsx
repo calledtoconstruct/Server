@@ -13,7 +13,7 @@ import {MoveGuestSheet} from '../../fleet/MoveGuestSheet'
 import {PinButton} from '../../fleet/PinButton'
 import {openStore} from '../../fleet/openStore'
 import {Icon} from '../../icons'
-import {shutdownTimeoutOf, useBackups, useMachineAction, useMachineDetails, when, type MachineDetails} from '../api'
+import {shutdownTimeoutOf, useBackups, useMachineAction, useMachineDetails, useRefreshBackupsWhenDone, when, type MachineDetails} from '../api'
 import {backupListView} from '../backupList'
 import {stopped} from '../panelKit'
 import {PORT_MAX, PORT_MIN, forwardAddMessage, forwardRemoveMessage, nextFreePort, takenPorts} from '../portForwardingState'
@@ -469,6 +469,7 @@ function VmBackups({d, hostId, folderBackups}: {d: MachineDetails; hostId?: stri
 		void qc.invalidateQueries({queryKey: ['machines.backups', d.id]})
 	}
 	const running = d.tasks.find((t) => t.type === 'backup' && t.status === 'running')
+	useRefreshBackupsWhenDone(d.id, !!running)
 	const restore = async (id: string, name: string) => {
 		if (await confirm({title: 'Restore as a new machine?', body: `A new machine is made from this backup of ${name}. ${d.name} itself isn’t changed.`, confirm: 'Restore', icon: 'restore'}))
 			action.mutate({path: 'machines.restoreBackup', input: {backupId: id}, done: 'Restoring as a new machine'})

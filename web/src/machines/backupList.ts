@@ -5,3 +5,5 @@ export function backupListView(q: {isLoading: boolean; error: unknown; data: {le
 	if (q.error && rows === 0 && !q.isLoading) return {loading: false, error: errorText(q.error), showEmpty: false}
 	return {loading: q.isLoading && rows === 0, error: null, showEmpty: !q.isLoading && !q.error && q.data?.length === 0}
 }
+
+export const backupEnded = (wasRunning: boolean, running: boolean) => wasRunning && !running
