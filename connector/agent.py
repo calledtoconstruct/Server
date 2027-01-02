@@ -8198,43 +8198,253 @@ def processes_end(args, proc="/proc", kill=None):
         raise RuntimeError(f"{name} can’t be closed from here: {refused.lower()}.")
     return {"ended": ended}
 
-SCRATCH_NAME = re.compile(r"^[A-Za-z0-9._-]{1,180}$")
+SCRATCH_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,179}")
 SCRATCH_CHUNK = 256 * 1024
+SCRATCH_SUBFOLDER = "modc-scratch"
+SCRATCH_GUESTS = {"vms": "This computer doesn’t allow virtual machines", "containers": "This computer doesn’t allow system containers"}
+SCRATCH_PROTECTED = ("/etc", "/boot", "/proc", "/sys", "/dev", "/usr", "/bin", "/sbin", "/run", "/var/lib", "/var/log", "/root")
+_SCRATCH_DIR_FD = all(fn in os.supports_dir_fd for fn in (os.open, os.mkdir, os.stat, os.unlink, os.rename)) and hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY")
+_SCRATCH_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_SCRATCH_OPEN = _SCRATCH_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0) | getattr(os, "O_BINARY", 0)
+_SCRATCH_UNSAFE_DIR = "The modc-scratch folder there is a link, isn’t a folder, or belongs to someone else."
+_SCRATCH_UNSAFE_FILE = "That scratch file is a link or isn’t a plain file."
+_SCRATCH_MISSING_FILE = "That scratch file isn’t there"
 
 
-def _scratch_file(args, need_name=True):
-    folder = str((args or {}).get("folder") or "")
-    name = str((args or {}).get("name") or "")
-    folder = os.path.normpath(folder)
-    if not folder.startswith("/") or folder == "/" or "\x00" in folder or any(part in ("", ".", "..") for part in folder.split("/")[1:]):
+def require_scratch_guest(allowed, guest):
+    if not isinstance(guest, str) or guest not in SCRATCH_GUESTS:
+        raise RuntimeError("Say whether scratch is for virtual machines or system containers.")
+    if not (allowed or {}).get(guest):
+        raise RuntimeError(SCRATCH_GUESTS[guest])
+    return guest
+
+
+def _scratch_inside(path, root):
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def _scratch_key(path):
+    if IS_WINDOWS:
+        path = os.path.splitdrive(path)[1].replace("\\", "/").lower()
+    if IS_MAC:
+        path = path.lower()
+        for alias in ("/etc", "/var", "/tmp"):
+            if _scratch_inside(path, "/private" + alias):
+                return path[len("/private"):]
+    return path
+
+
+def check_scratch_path(folder):
+    if not isinstance(folder, str) or not folder.startswith("/") or "\x00" in folder or (IS_WINDOWS and "\\" in folder):
         raise RuntimeError("Choose a folder on this computer for scratch.")
-    if need_name and not SCRATCH_NAME.match(name):
+    parts = [part for part in folder.split("/") if part]
+    if not parts:
+        raise RuntimeError("Choose a folder on this computer for scratch.")
+    if ".." in parts:
+        raise RuntimeError("A scratch folder path can’t contain “..”.")
+    if any(part.startswith(".") for part in parts):
+        raise RuntimeError("Scratch can’t use a hidden folder.")
+    clean = "/" + "/".join(parts)
+    key = _scratch_key(clean)
+    work = key + "/" + SCRATCH_SUBFOLDER
+    guarded = any(_scratch_inside(key, root) for root in SCRATCH_PROTECTED) and not _scratch_inside(key, "/run/media")
+    guarded = guarded or key.startswith("/lib")
+    for own in (DATA_DIR, CONFIG_DIR):
+        for root in (os.path.abspath(own), os.path.realpath(own)):
+            if _scratch_inside(work, _scratch_key(root)):
+                guarded = True
+    if guarded:
+        raise RuntimeError("Scratch can’t use that system folder.")
+    return clean
+
+
+def resolve_scratch_folder(folder):
+    real = os.path.realpath(check_scratch_path(folder))
+    check_scratch_path(os.path.splitdrive(real)[1].replace("\\", "/") if IS_WINDOWS else real)
+    if not os.path.isdir(real):
+        raise RuntimeError("That scratch folder isn’t there.")
+    return real
+
+
+def check_scratch_name(name):
+    if not isinstance(name, str) or not SCRATCH_NAME.fullmatch(name):
         raise RuntimeError("That scratch file name isn’t valid.")
-    os.makedirs(folder, mode=0o700, exist_ok=True)
-    root = os.path.realpath(folder)
-    if not need_name:
-        return root, None
-    path = os.path.join(root, name)
-    if os.path.dirname(path) != root:
-        raise RuntimeError("That scratch path is outside the folder.")
-    return root, path
+    return name
+
+
+class ScratchDir:
+    def __init__(self, path, fd=None):
+        self.path, self.fd = path, fd
+
+    def at(self, name):
+        if self.fd is None:
+            return os.path.join(self.path, name), {}
+        return name, {"dir_fd": self.fd}
+
+    def close(self):
+        fd, self.fd = self.fd, None
+        if fd is not None:
+            os.close(fd)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+
+
+def _scratch_is_link(st):
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)
+
+
+def _check_scratch_dir(st):
+    if _scratch_is_link(st) or not stat.S_ISDIR(st.st_mode):
+        raise RuntimeError(_SCRATCH_UNSAFE_DIR)
+    if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+        raise RuntimeError(_SCRATCH_UNSAFE_DIR)
+
+
+def _scratch_opened_path(fd, path):
+    if IS_MAC or os.path.isdir("/proc/self/fd"):
+        return _fd_real(fd)
+    return path
+
+
+def open_scratch_dir(folder, create=False):
+    real = resolve_scratch_folder(folder)
+    parent = ScratchDir(real)
+    try:
+        if _SCRATCH_DIR_FD:
+            try:
+                parent.fd = os.open(real, os.O_RDONLY | os.O_DIRECTORY | _SCRATCH_NOFOLLOW)
+            except OSError as e:
+                raise RuntimeError("That scratch folder can’t be opened.") from e
+            parent.path = _scratch_opened_path(parent.fd, real)
+            check_scratch_path(parent.path)
+        target, where = parent.at(SCRATCH_SUBFOLDER)
+        path = os.path.join(parent.path, SCRATCH_SUBFOLDER)
+        if create:
+            try:
+                os.mkdir(target, 0o700, **where)
+            except FileExistsError:
+                pass
+        try:
+            st = os.stat(target, follow_symlinks=False, **where)
+        except FileNotFoundError:
+            return None
+        _check_scratch_dir(st)
+        if parent.fd is None:
+            return ScratchDir(path)
+        try:
+            fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY | _SCRATCH_NOFOLLOW, **where)
+        except OSError as e:
+            raise RuntimeError(_SCRATCH_UNSAFE_DIR) from e
+        try:
+            _check_scratch_dir(os.fstat(fd))
+        except BaseException:
+            os.close(fd)
+            raise
+        return ScratchDir(path, fd)
+    finally:
+        parent.close()
+
+
+def _check_scratch_file(st):
+    if _scratch_is_link(st) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise RuntimeError(_SCRATCH_UNSAFE_FILE)
+    return st
+
+
+def stat_scratch_file(sdir, name):
+    target, where = sdir.at(check_scratch_name(name))
+    try:
+        st = os.stat(target, follow_symlinks=False, **where)
+    except FileNotFoundError:
+        return None
+    return _check_scratch_file(st)
+
+
+def open_scratch_file(sdir, name, write=False, truncate=False):
+    seen = stat_scratch_file(sdir, name)
+    if seen is None and not write:
+        raise RuntimeError(_SCRATCH_MISSING_FILE)
+    target, where = sdir.at(name)
+    flags = _SCRATCH_OPEN | (os.O_WRONLY if write else os.O_RDONLY)
+    if write:
+        flags |= os.O_CREAT
+        if seen is None and not where:
+            flags |= os.O_EXCL
+    try:
+        fd = os.open(target, flags, 0o600, **where)
+    except FileNotFoundError as e:
+        raise RuntimeError(_SCRATCH_MISSING_FILE) from e
+    except OSError as e:
+        if e.errno in (errno.ELOOP, errno.EMLINK, errno.EISDIR, errno.ENXIO, errno.EEXIST):
+            raise RuntimeError(_SCRATCH_UNSAFE_FILE) from e
+        raise
+    try:
+        st = _check_scratch_file(os.fstat(fd))
+        if not where and seen is not None and not os.path.samestat(seen, st):
+            raise RuntimeError(_SCRATCH_UNSAFE_FILE)
+        if not IS_WINDOWS:
+            os.set_blocking(fd, True)
+        if write and truncate:
+            os.ftruncate(fd, 0)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _unlink_scratch(sdir, name):
+    target, where = sdir.at(name)
+    try:
+        os.unlink(target, **where)
+    except FileNotFoundError:
+        pass
+
+
+def remove_scratch_file(sdir, name):
+    if stat_scratch_file(sdir, name) is not None:
+        _unlink_scratch(sdir, name)
+
+
+def create_scratch_temp(sdir):
+    temp = ".modc-" + os.urandom(8).hex() + ".part"
+    target, where = sdir.at(temp)
+    fd = os.open(target, os.O_RDWR | os.O_CREAT | os.O_EXCL | _SCRATCH_NOFOLLOW | getattr(os, "O_BINARY", 0), 0o600, **where)
+    return fd, temp
+
+
+def commit_scratch_temp(sdir, temp, name):
+    stat_scratch_file(sdir, name)
+    if sdir.fd is None:
+        os.replace(os.path.join(sdir.path, temp), os.path.join(sdir.path, name))
+    else:
+        os.rename(temp, name, src_dir_fd=sdir.fd, dst_dir_fd=sdir.fd)
+
+
+def discard_scratch_temp(sdir, temp):
+    try:
+        _unlink_scratch(sdir, temp)
+    except OSError:
+        pass
 
 
 def scratch_write(args):
-    _root, path = _scratch_file(args)
-    offset = (args or {}).get("offset")
+    args = args or {}
+    name = check_scratch_name(args.get("name"))
+    offset = args.get("offset")
     if type(offset) is not int or offset < 0:
         raise RuntimeError("Bad scratch write")
     try:
-        raw = base64.b64decode(str((args or {}).get("data") or ""), validate=True)
+        raw = base64.b64decode(str(args.get("data") or ""), validate=True)
     except Exception:
         raise RuntimeError("Bad scratch write")
     if len(raw) > SCRATCH_CHUNK:
         raise RuntimeError("Bad scratch write")
-    flags = os.O_WRONLY | os.O_CREAT
-    if offset == 0:
-        flags |= os.O_TRUNC
-    fd = os.open(path, flags, 0o600)
+    with open_scratch_dir(args.get("folder"), create=True) as sdir:
+        fd = open_scratch_file(sdir, name, write=True, truncate=offset == 0)
     try:
         os.lseek(fd, offset, os.SEEK_SET)
         written = 0
@@ -8248,78 +8458,135 @@ def scratch_write(args):
     return {"ok": True}
 
 
+def _existing_scratch_dir(folder):
+    sdir = open_scratch_dir(folder)
+    if sdir is None:
+        raise RuntimeError(_SCRATCH_MISSING_FILE)
+    return sdir
+
+
 def scratch_read(args):
-    _root, path = _scratch_file(args)
-    offset = (args or {}).get("offset")
-    length = (args or {}).get("length")
+    args = args or {}
+    name = check_scratch_name(args.get("name"))
+    offset = args.get("offset")
+    length = args.get("length")
     if type(offset) is not int or offset < 0 or type(length) is not int or length < 1 or length > SCRATCH_CHUNK:
         raise RuntimeError("Bad scratch read")
-    if not os.path.isfile(path):
-        raise RuntimeError("That scratch file isn’t there")
-    with open(path, "rb") as fh:
+    with _existing_scratch_dir(args.get("folder")) as sdir:
+        fd = open_scratch_file(sdir, name)
+    with os.fdopen(fd, "rb") as fh:
         fh.seek(offset)
         raw = fh.read(length)
     return {"data": base64.b64encode(raw).decode("ascii"), "bytes": len(raw)}
 
 
 def scratch_stat(args):
-    _root, path = _scratch_file(args)
-    if not os.path.isfile(path):
+    args = args or {}
+    name = check_scratch_name(args.get("name"))
+    sdir = open_scratch_dir(args.get("folder"))
+    if sdir is None:
         return {"size": 0}
-    return {"size": os.path.getsize(path)}
+    with sdir:
+        st = stat_scratch_file(sdir, name)
+    return {"size": st.st_size if st else 0}
 
 
 def scratch_delete(args):
-    _root, path = _scratch_file(args)
-    try:
-        os.unlink(path)
-    except OSError:
-        pass
+    args = args or {}
+    name = check_scratch_name(args.get("name"))
+    sdir = open_scratch_dir(args.get("folder"))
+    if sdir is not None:
+        with sdir:
+            try:
+                remove_scratch_file(sdir, name)
+            except OSError:
+                pass
     return {"ok": True}
 
 
 def scratch_scrub(args):
-    _root, path = _scratch_file(args)
-    if not os.path.isfile(path):
-        raise RuntimeError("That scratch file isn’t there")
-    helper = LXC_HELPER if os.path.isfile(LXC_HELPER) else os.path.join(os.path.dirname(os.path.abspath(__file__)), "lxc-helper.py")
-    if not os.path.isfile(helper):
-        raise RuntimeError("That computer can’t prepare the scratch copy.")
-    import importlib.util
-    spec = importlib.util.spec_from_file_location("lxc_helper", helper)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    share = (args or {}).get("sharePath")
-    mod.scrub_instance_backup(path, share if isinstance(share, str) and share else None)
+    args = args or {}
+    name = check_scratch_name(args.get("name"))
+    with _existing_scratch_dir(args.get("folder")) as sdir:
+        if stat_scratch_file(sdir, name) is None:
+            raise RuntimeError(_SCRATCH_MISSING_FILE)
+        helper = LXC_HELPER if os.path.isfile(LXC_HELPER) else os.path.join(os.path.dirname(os.path.abspath(__file__)), "lxc-helper.py")
+        if not os.path.isfile(helper):
+            raise RuntimeError("That computer can’t prepare the scratch copy.")
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("lxc_helper", helper)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        share = args.get("sharePath")
+        mod.scrub_instance_backup(os.path.join(sdir.path, name), share if isinstance(share, str) and share else None)
     return {"ok": True}
+
+
+def scratch_disk_format(fd):
+    head = b""
+    while len(head) < 104:
+        chunk = os.read(fd, 104 - len(head))
+        if not chunk:
+            break
+        head += chunk
+    if head[:4] != b"QFI\xfb":
+        return "raw"
+    version = struct.unpack(">I", head[4:8])[0] if len(head) >= 8 else 0
+    if version not in (2, 3) or len(head) < (104 if version == 3 else 72):
+        raise RuntimeError("That scratch disk has an invalid qcow2 header.")
+    backing_offset, backing_size = struct.unpack(">QI", head[8:20])
+    if backing_offset or backing_size:
+        raise RuntimeError("That scratch disk has a backing file, so it can’t be converted.")
+    if version == 3 and struct.unpack(">Q", head[72:80])[0] & 4:
+        raise RuntimeError("That scratch disk has an external data file, so it can’t be converted.")
+    return "qcow2"
 
 
 def scratch_convert(args):
-    folder = str((args or {}).get("folder") or "")
-    src = str((args or {}).get("src") or "")
-    dest = str((args or {}).get("dest") or "")
-    _scratch_file({"folder": folder, "name": src})
-    _root, dest_path = _scratch_file({"folder": folder, "name": dest})
-    src_path = os.path.join(_root, src)
-    if not os.path.isfile(src_path):
-        raise RuntimeError("That scratch file isn’t there")
-    part = dest_path + ".part"
-    try:
-        subprocess.run(["qemu-img", "convert", "-O", "qcow2", src_path, part], check=True, timeout=6 * 60 * 60)
-        size = int((args or {}).get("diskSizeGb") or 0)
-        if size > 0:
-            subprocess.run(["qemu-img", "resize", part, "%dG" % size], check=True, timeout=120)
-        os.replace(part, dest_path)
-    except Exception:
+    args = args or {}
+    src = check_scratch_name(args.get("src"))
+    dest = check_scratch_name(args.get("dest"))
+    with _existing_scratch_dir(args.get("folder")) as sdir:
+        fd = open_scratch_file(sdir, src)
         try:
-            os.unlink(part)
-        except OSError:
-            pass
-        raise RuntimeError("That computer couldn’t convert the scratch disk. Install qemu-img there.")
+            fmt = scratch_disk_format(fd)
+        finally:
+            os.close(fd)
+        stat_scratch_file(sdir, dest)
+        fd, temp = create_scratch_temp(sdir)
+        os.close(fd)
+        part = os.path.join(sdir.path, temp)
+        try:
+            subprocess.run(["qemu-img", "convert", "-f", fmt, "-O", "qcow2", os.path.join(sdir.path, src), part], check=True, timeout=6 * 60 * 60)
+            size = int(args.get("diskSizeGb") or 0)
+            if size > 0:
+                subprocess.run(["qemu-img", "resize", "-f", "qcow2", part, "%dG" % size], check=True, timeout=120)
+            commit_scratch_temp(sdir, temp, dest)
+        except Exception:
+            discard_scratch_temp(sdir, temp)
+            raise RuntimeError("That computer couldn’t convert the scratch disk. Install qemu-img there.")
     return {"ok": True}
 
 
-ACTIONS = {"plugin-install": plugin_install, "plugin-remove": plugin_remove, "theme-set": theme_set, "reboot": reboot, "shutdown": shutdown, "suspend": suspend, "host-logs": host_logs, "sign-ins": sign_in_loginctl, "processes-list": processes_list, "processes-end": processes_end, "lan-link": lan_link, "scratch-write": scratch_write, "scratch-read": scratch_read, "scratch-stat": scratch_stat, "scratch-delete": scratch_delete, "scratch-convert": scratch_convert, "scratch-scrub": scratch_scrub}
+SCRATCH_ACTIONS = {"scratch-write": scratch_write, "scratch-read": scratch_read, "scratch-stat": scratch_stat, "scratch-delete": scratch_delete, "scratch-convert": scratch_convert, "scratch-scrub": scratch_scrub}
+SCRATCH_ACTION_GUEST = {"scratch-convert": "vms", "scratch-scrub": "containers"}
+
+
+def scratch_call(name, args, allowed):
+    if not (allowed or {}).get("manage"):
+        raise RuntimeError("This computer doesn’t allow managing")
+    fn = SCRATCH_ACTIONS.get(name)
+    if not fn:
+        raise RuntimeError("Unknown action")
+    if not isinstance(args, dict):
+        args = {}
+    guest = require_scratch_guest(allowed, args.get("guest"))
+    if SCRATCH_ACTION_GUEST.get(name, guest) != guest:
+        raise RuntimeError("That scratch action isn’t for this kind of guest.")
+    return fn(args)
+
+
+ACTIONS = {"plugin-install": plugin_install, "plugin-remove": plugin_remove, "theme-set": theme_set, "reboot": reboot, "shutdown": shutdown, "suspend": suspend, "host-logs": host_logs, "sign-ins": sign_in_loginctl, "processes-list": processes_list, "processes-end": processes_end, "lan-link": lan_link}
 HELPER = "/usr/local/libexec/omarchy-connector/helper.py"
 VM_HELPER = os.path.join(DATA_DIR, "vm-helper.py")
 VM_MULTI = os.path.join(DATA_DIR, "virtio-multi-output")
@@ -10839,6 +11106,8 @@ class Connection:
                     allowed=self.allowed,
                     progress=lambda p: self.send({"op": "progress", "id": msg.get("id"), "percent": p, "step": "download"}),
                 )
+            elif name in SCRATCH_ACTIONS or str(name).startswith("scratch-"):
+                data = scratch_call(name, msg.get("args") or {}, allowed=self.allowed)
             elif name in LXC_ACTIONS or str(name).startswith("lxc-"):
                 data = lxc_call(name, msg.get("args") or {}, allowed=self.allowed)
             elif name in STORAGE_ACTIONS or str(name).startswith("storage-"):

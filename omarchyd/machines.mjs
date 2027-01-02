@@ -494,6 +494,7 @@ export function createMachines({dataDir, catalogUrl = CATALOG_URL, fetchImpl = f
 		if (!place) return null
 		return openScratchWork({
 			place,
+			guest: 'vms',
 			password: resourceScratchSecret?.() ?? '',
 			dataDir,
 			connector,
@@ -529,6 +530,10 @@ export function createMachines({dataDir, catalogUrl = CATALOG_URL, fetchImpl = f
 	async function clearRemoteScratch(name) {
 		const place = scratchPlace()
 		if (!place || place.kind === 'server' || !name) return
+		if (place.kind === 'joined') {
+			await scratchWork().then((work) => work?.remove(name)).catch(() => {})
+			return
+		}
 		await deleteScratchFile({
 			place,
 			password: resourceScratchSecret?.() ?? '',
@@ -536,12 +541,6 @@ export function createMachines({dataDir, catalogUrl = CATALOG_URL, fetchImpl = f
 			dataDir,
 			mountNas: mountScratchNas,
 			run,
-			dropJoined: async (computerId, path) => {
-				const place = scratchPlace()
-				if (connector?.call && place?.kind === 'joined') {
-					await connector.call(computerId, 'scratch-delete', {folder: place.path, name: path.split('/').pop()}, 60_000).catch(() => {})
-				}
-			},
 		}).catch(() => {})
 	}
 	function ensureImage(img, onProgress = () => {}, {scratch = false} = {}) {

@@ -1,9 +1,58 @@
+import {lstat, readlink, realpath} from 'node:fs/promises'
+import {posix} from 'node:path'
+
 import {readJsonState, writeAtomic} from '../atomic.mjs'
 import {checkNasPassword, cleanMountNas} from '../nas.mjs'
 import {RpcError} from '../rpc.mjs'
 
 const KINDS = new Set(['server', 'joined', 'nas'])
 const NAS_FIELDS = ['kind', 'host', 'share', 'folder', 'username']
+
+const PROTECTED = ['/etc', '/boot', '/proc', '/sys', '/dev', '/usr', '/bin', '/sbin', '/run', '/var/lib', '/var/log', '/root']
+const MAC_ALIAS = /^\/private(\/(?:etc|var|tmp))(?=\/|$)/
+
+const inside = (path, root) => path === root || path.startsWith(`${root}/`)
+
+function guarded(path) {
+	if (path.startsWith('/lib')) return true
+	return !inside(path, '/run/media') && PROTECTED.some((root) => inside(path, root))
+}
+
+export function checkScratchPath(path, {joined = false, code = 'BAD_REQUEST'} = {}) {
+	if (typeof path !== 'string' || !path.startsWith('/') || path.includes('\0')) throw new RpcError(code, 'Choose a folder for scratch.')
+	const parts = path.split('/').filter(Boolean)
+	if (parts.includes('..')) throw new RpcError(code, 'A scratch folder path can’t contain “..”.')
+	if (parts.some((part) => part.startsWith('.'))) throw new RpcError(code, 'Scratch can’t use a hidden folder.')
+	const clean = `/${parts.join('/')}`
+	if (guarded(clean) || (joined && guarded(clean.replace(MAC_ALIAS, '$1')))) throw new RpcError(code, 'Scratch can’t use that system folder.')
+	return clean
+}
+
+async function resolveMissing(path, hops = 0) {
+	try {
+		return await realpath(path)
+	} catch (error) {
+		if (error?.code === 'ELOOP' || hops > 40) throw error
+	}
+	const parent = posix.dirname(path)
+	if (parent === path) return path
+	const link = await lstat(path).then((st) => st.isSymbolicLink(), () => false)
+	const base = await resolveMissing(parent, hops)
+	if (!link) return posix.join(base, posix.basename(path))
+	return resolveMissing(posix.resolve(base, await readlink(path)), hops + 1)
+}
+
+export async function checkServerScratchPath(path, {code = 'BAD_REQUEST'} = {}) {
+	const clean = checkScratchPath(path, {code})
+	let real
+	try {
+		real = await resolveMissing(clean)
+	} catch {
+		throw new RpcError(code, 'That scratch folder can’t be reached.')
+	}
+	checkScratchPath(real, {code})
+	return real
+}
 
 function text(value) {
 	const out = String(value ?? '').trim()
@@ -63,11 +112,13 @@ export function createScratch({file, secretsFile, unmountNas = null}) {
 		if (kind === 'server') {
 			next.path = text(input.path)
 			if (!next.path.startsWith('/')) throw new RpcError('BAD_REQUEST', 'Choose a folder on this server for scratch.')
+			await checkServerScratchPath(next.path)
 		} else if (kind === 'joined') {
 			next.computerId = text(input.computerId)
 			next.path = text(input.path)
 			next.path = next.path.replace(/\/+$/, '') || '/'
 			if (!next.computerId || !next.path.startsWith('/') || next.path === '/' || next.path.split('/').some((part) => part === '.' || part === '..')) throw new RpcError('BAD_REQUEST', 'Choose a joined computer and a folder on it for scratch.')
+			checkScratchPath(next.path, {joined: true})
 		} else {
 			Object.assign(next, cleanMountNas(input))
 			nextPassword = nasPassword(input, next)

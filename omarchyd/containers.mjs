@@ -1621,6 +1621,7 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 		if (!place) return null
 		return openScratchWork({
 			place,
+			guest: 'containers',
 			password: resourceScratchSecret?.() ?? '',
 			dataDir,
 			connector,

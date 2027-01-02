@@ -237,8 +237,9 @@ test('starting the service removes leftover auth files', async (t) => {
 test('deleting a NAS scratch file goes through the mounted share', async (t) => {
 	const dataDir = await tempDir(t)
 	const dir = join(dataDir, 'mounted')
-	await mkdir(dir)
-	await writeFile(join(dir, 'guest.qcow2'), 'disk')
+	await mkdir(join(dir, 'modc-scratch'), {recursive: true})
+	await writeFile(join(dir, 'modc-scratch', 'guest.qcow2'), 'disk')
+	await writeFile(join(dir, 'guest.qcow2'), 'owner')
 	const opened = []
 	await files.deleteScratchFile({
 		place,
@@ -252,6 +253,7 @@ test('deleting a NAS scratch file goes through the mounted share', async (t) => 
 		run: async (cmd) => assert.fail(`unexpected ${cmd}`),
 	})
 	assert.deepEqual(opened, [place])
-	assert.deepEqual(await readdir(dir), [])
+	assert.deepEqual(await readdir(join(dir, 'modc-scratch')), [])
+	assert.equal(await readFile(join(dir, 'guest.qcow2'), 'utf8'), 'owner')
 	assert.deepEqual(await authFiles(dataDir), [])
 })

@@ -65,7 +65,7 @@ test('a saved scratch place stays unused when the create does not need it', asyn
 		const end = Date.now() + 4000
 		while (Date.now() < end && !env.converts.length) await new Promise((resolve) => setTimeout(resolve, 40))
 		assert.equal(env.converts.length > 0, true)
-		assert.equal((await readdir(env.scratch)).some((name) => name.startsWith('testos-amd64')), false)
+		assert.deepEqual(await readdir(env.scratch), [])
 		assert.equal(env.converts.some((path) => path.startsWith(env.scratch)), false)
 	} finally {
 		env.fixture.close()
@@ -81,14 +81,15 @@ test('an uncached image download lands in scratch only when the create needs it'
 		const end = Date.now() + 4000
 		let names = []
 		while (Date.now() < end) {
-			names = await readdir(env.scratch)
+			names = await readdir(join(env.scratch, 'modc-scratch')).catch(() => [])
 			if (names.some((name) => name.startsWith('testos-amd64'))) break
 			await new Promise((resolve) => setTimeout(resolve, 40))
 		}
 		assert.equal(names.some((name) => name.startsWith('testos-amd64')), true)
 		const convertEnd = Date.now() + 4000
 		while (Date.now() < convertEnd && !env.converts.length) await new Promise((resolve) => setTimeout(resolve, 40))
-		assert.equal(env.converts.some((path) => path.startsWith(env.scratch)), true)
+		assert.deepEqual(await readdir(env.scratch), ['modc-scratch'])
+		assert.equal(env.converts.some((path) => path.startsWith(join(env.scratch, 'modc-scratch') + '/')), true)
 	} finally {
 		env.fixture.close()
 		await rm(env.root, {recursive: true, force: true})

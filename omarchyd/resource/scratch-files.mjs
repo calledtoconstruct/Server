@@ -7,13 +7,16 @@ import {promisify} from 'node:util'
 
 import {checkNasPassword, cleanMountNas} from '../nas.mjs'
 import {RpcError} from '../rpc.mjs'
+import {checkScratchPath, checkServerScratchPath} from './scratch.mjs'
 
 const exec = promisify(execFile)
 const HELPER = '/usr/local/libexec/omarchy-server/helper.mjs'
 export const NAS_SCRATCH_MOUNT = '/run/omarchy-server-scratch/share'
 const SMB_AUTH_PREFIX = 'resource-scratch-smb-auth-'
 export const SCRATCH_CHUNK = 256 * 1024
-const SAFE_NAME = /^[A-Za-z0-9._-]{1,180}$/
+export const SCRATCH_SUBFOLDER = 'modc-scratch'
+const SAFE_NAME = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,179}$/
+const GUESTS = new Set(['vms', 'containers'])
 
 function scratchName(name) {
 	const file = basename(String(name ?? ''))
@@ -136,12 +139,23 @@ export async function removeStaleSmbAuth(dataDir) {
 	}
 }
 
-function joinedScratch({place, connector}) {
+async function scratchSubfolder(folder) {
+	const dir = join(folder, SCRATCH_SUBFOLDER)
+	await mkdir(dir, {mode: 0o700}).catch((error) => {
+		if (error?.code !== 'EEXIST') throw error
+	})
+	const st = await lstat(dir)
+	if (st.isSymbolicLink()) throw new RpcError('PRECONDITION_FAILED', `Scratch can’t use a link for its ${SCRATCH_SUBFOLDER} folder.`)
+	if (!st.isDirectory()) throw new RpcError('PRECONDITION_FAILED', `${SCRATCH_SUBFOLDER} in the scratch place isn’t a folder.`)
+	return dir
+}
+
+function joinedScratch({place, connector, guest}) {
 	const folder = place.path
 	const call = async (verb, args = {}, timeout = 60_000) => {
 		if (!connector?.call) throw new RpcError('PRECONDITION_FAILED', 'That computer can’t receive scratch files.')
 		try {
-			return await connector.call(place.computerId, verb, {folder, ...args}, timeout)
+			return await connector.call(place.computerId, verb, {folder, guest, ...args}, timeout)
 		} catch (error) {
 			if (/Unknown action|doesn’t know|doesn't know/i.test(String(error?.message ?? error))) {
 				throw new RpcError('PRECONDITION_FAILED', 'That computer needs a connector update before it can hold scratch files.')
@@ -152,6 +166,7 @@ function joinedScratch({place, connector}) {
 	return {
 		kind: 'joined',
 		folder,
+		guest,
 		async writeChunk(name, offset, data) {
 			const buf = Buffer.from(data)
 			let at = 0
@@ -222,23 +237,27 @@ function joinedScratch({place, connector}) {
 	}
 }
 
-export async function openScratchWork({place, password, dataDir, connector, mountNas, run}) {
+export async function openScratchWork({place, guest, password, dataDir, connector, mountNas, run}) {
 	if (!place || place.kind === 'none') return null
 	if (place.kind === 'server') {
 		if (typeof place.path !== 'string' || !place.path.startsWith('/')) throw new RpcError('PRECONDITION_FAILED', 'Choose a folder on this server for scratch.')
+		await checkServerScratchPath(place.path, {code: 'PRECONDITION_FAILED'})
 		await mkdir(place.path, {recursive: true, mode: 0o700})
-		return {kind: 'local', dir: place.path}
+		await checkServerScratchPath(place.path, {code: 'PRECONDITION_FAILED'})
+		return {kind: 'local', dir: await scratchSubfolder(place.path)}
 	}
 	if (place.kind === 'nas') {
 		const dir = await (mountNas ?? mountNasScratch)({place, password, dataDir, run})
 		if (!dir) throw new RpcError('PRECONDITION_FAILED', 'This server can’t mount the NAS scratch place.')
-		return {kind: 'local', dir}
+		return {kind: 'local', dir: await scratchSubfolder(dir)}
 	}
 	if (place.kind === 'joined') {
 		if (!place.computerId || typeof place.path !== 'string' || !place.path.startsWith('/')) {
 			throw new RpcError('PRECONDITION_FAILED', 'Choose a joined computer and a folder on it for scratch.')
 		}
-		return joinedScratch({place, connector})
+		checkScratchPath(place.path, {joined: true, code: 'PRECONDITION_FAILED'})
+		if (!GUESTS.has(guest)) throw new RpcError('PRECONDITION_FAILED', 'Say whether scratch is for virtual machines or system containers.')
+		return joinedScratch({place, connector, guest})
 	}
 	return null
 }

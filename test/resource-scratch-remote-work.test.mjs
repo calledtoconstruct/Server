@@ -75,7 +75,7 @@ test('a NAS scratch create writes the download on the NAS, not under the server 
 		await env.machines.procedures['machines.create'].run({name: 'Box', osId: 'testos-amd64', cores: 1, memoryGb: 1, diskSizeGb: 10, username: 'chris', password: 'hunter2', connector: false})
 		await waitFor(async () => env.converts.length > 0)
 		const localScratch = await readdir(join(env.dataDir, 'scratch-work')).catch(() => [])
-		assert.equal(env.converts.some((path) => path.startsWith(env.mounted)), true)
+		assert.equal(env.converts.some((path) => path.startsWith(`${join(env.mounted, 'modc-scratch')}/`)), true)
 		assert.equal(env.converts.some((path) => path.startsWith(env.dataDir)), false)
 		assert.equal(localScratch.length, 0)
 	} finally {
@@ -174,3 +174,31 @@ test('a failed joined scratch create keeps the scratch download', async () => {
 	}
 })
 
+test('a finished joined scratch create clears its download as a virtual machine', async () => {
+	const stored = new Map()
+	const calls = []
+	const connector = {
+		call: async (_id, verb, args) => {
+			calls.push({verb, args})
+			if (verb === 'scratch-write') stored.set(args.name, Buffer.from(args.data, 'base64'))
+			if (verb === 'scratch-stat') return {size: stored.get(args.name)?.length ?? 0}
+			if (verb === 'scratch-read') return {data: stored.get(args.name).subarray(args.offset, args.offset + args.length).toString('base64')}
+			if (verb === 'scratch-convert') stored.set(args.dest, Buffer.from('converted'))
+			if (verb === 'scratch-delete') stored.delete(args.name)
+			return {ok: true}
+		},
+	}
+	const env = await boot({place: {kind: 'joined', computerId: 'box1', path: '/var/scratch'}, connector})
+	try {
+		await env.machines.ready
+		await env.machines.procedures['machines.create'].run({name: 'Box', osId: 'testos-amd64', cores: 1, memoryGb: 1, diskSizeGb: 10, username: 'chris', password: 'hunter2', connector: false})
+		const cleared = () => calls.filter((call) => call.verb === 'scratch-delete')
+		await waitFor(async () => cleared().length >= 3)
+		assert.equal(cleared().length, 3)
+		assert.deepEqual(cleared()[2].args, {folder: '/var/scratch', guest: 'vms', name: 'testos-amd64.qcow2'})
+		assert.deepEqual([...new Set(calls.map((call) => call.args.guest))], ['vms'])
+	} finally {
+		env.fixture.close()
+		await rm(env.root, {recursive: true, force: true})
+	}
+})

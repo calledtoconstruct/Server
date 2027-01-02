@@ -146,6 +146,7 @@ test('a joined-scratch move lets the disk conversion run for six hours', async (
 		await env.machines.procedures['machines.move'].run({id: 'abcd1234', hostId: DEST, mode: 'offline', useScratch: true})
 		const convert = env.calls.find((call) => call.name === 'scratch-convert')
 		assert.equal(convert.timeout >= 6 * 60 * 60_000, true)
+		assert.deepEqual([...new Set(env.calls.filter((call) => call.name.startsWith('scratch-')).map((call) => call.args.guest))], ['vms'])
 	} finally {
 		await rm(env.root, {recursive: true, force: true})
 	}
