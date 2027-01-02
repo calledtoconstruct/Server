@@ -1,12 +1,9 @@
-import {execFile} from 'node:child_process'
-import {stat, writeFile} from 'node:fs/promises'
+import {stat} from 'node:fs/promises'
 import {join} from 'node:path'
-import {promisify} from 'node:util'
-
-const exec = promisify(execFile)
 
 import {createBuffers} from './buffers.mjs'
 import {createScratch} from './scratch.mjs'
+import {removeStaleSmbAuth, runScratchSmb, unmountNasScratch} from './scratch-files.mjs'
 import {createCommit} from './commit.mjs'
 import {evaluate} from './evaluate.mjs'
 import {createFacts, readLocalFacts} from './facts.mjs'
@@ -29,12 +26,13 @@ function memoryFromMetrics(metrics) {
 	return {capacity: total, free: Math.max(0, total - used)}
 }
 
-export async function createResourceService({dataDir, home, listAgents}) {
+export async function createResourceService({dataDir, home, listAgents, unmountNas = () => unmountNasScratch(), runSmb}) {
 	const buffers = createBuffers({file: join(dataDir, 'resource-buffers.json')})
-	const scratch = createScratch({file: join(dataDir, 'resource-scratch.json'), secretsFile: join(dataDir, 'resource-scratch-secret.json')})
+	const scratch = createScratch({file: join(dataDir, 'resource-scratch.json'), secretsFile: join(dataDir, 'resource-scratch-secret.json'), unmountNas})
 	const ledger = createLedger({file: join(dataDir, 'resource-ledger.json')})
 	await buffers.load()
 	await scratch.load()
+	await removeStaleSmbAuth(dataDir)
 	const facts = createFacts({
 		readLocal: () => readLocalFacts(dataDir || home),
 		listJoined: async () => {
@@ -65,11 +63,9 @@ export async function createResourceService({dataDir, home, listAgents}) {
 			if (place.kind === 'nas') {
 				const password = scratch.secret()
 				if (!password || !place.host || !place.share || !place.username) return null
-				const auth = join(dataDir, 'resource-scratch-smb.auth')
-				await writeFile(auth, `username=${place.username}\npassword=${password}\n`, {mode: 0o600})
 				try {
-					const {stdout} = await exec('smbclient', [`//${place.host}/${place.share}`, '-A', auth, '-c', 'du'], {timeout: 15000})
-					const hit = String(stdout).match(/(\d+)\s+blocks of size (\d+)\.\s+(\d+)\s+blocks available/)
+					const stdout = await runScratchSmb({place, password, dataDir, command: 'du', run: runSmb, timeout: 15000})
+					const hit = stdout.match(/(\d+)\s+blocks of size (\d+)\.\s+(\d+)\s+blocks available/)
 					if (!hit) return null
 					const size = Number(hit[2])
 					return {disk: {capacity: Number(hit[1]) * size, free: Number(hit[3]) * size, pool: `nas:${place.host}/${place.share}`}, memory: null}

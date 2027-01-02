@@ -1,6 +1,7 @@
 #!/usr/bin/node
 import {changeReach, keepReach, reachStatus, undoReach} from './firewallReach.mjs'
 import {execFile} from 'node:child_process'
+import {randomBytes} from 'node:crypto'
 import {realpathSync} from 'node:fs'
 import {unlinkSync} from 'node:fs'
 import {access as fileAccess, chmod, chown, constants as fsConstants, lstat, mkdir, open as openFile, readdir, readFile, readlink, realpath, rename, stat as fileStat, unlink, writeFile} from 'node:fs/promises'
@@ -111,6 +112,13 @@ export async function cpuEnergyZones(fs, root = '/sys/class/powercap', hwmonRoot
 	if (powercap.some((zone) => packageZone(zone.name))) return powercap
 	return [...powercap, ...(await hwmonZones(fs, hwmonRoot))]
 }
+
+const SCRATCH_ROOT = '/run/omarchy-server-scratch'
+const SCRATCH_MOUNT = `${SCRATCH_ROOT}/share`
+const SCRATCH_PRIVATE = `${SCRATCH_ROOT}/private`
+const SCRATCH_HOST = /^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,62})(?:\.[A-Za-z0-9-]{1,63})*|\d{1,3}(?:\.\d{1,3}){3})$/
+const SCRATCH_SHARE = /^[^\\/:*?"<>|\x00-\x1f\x7f-\x9f]{1,80}$/
+const SCRATCH_USER = /^[^\x00-\x1f\x7f-\x9f"]{1,128}$/
 
 const BY_ID = /^\/dev\/disk\/by-id\/[A-Za-z0-9._:+-]+$/
 const NAME = /^[a-z][a-z0-9-]{0,31}$/
@@ -385,6 +393,19 @@ export function createHelper({run = defaultRun, user, fs = liveFs, openSocket = 
 	if (!user?.name || !/^[a-z_][a-z0-9_-]{0,31}$/.test(user.name) || !Number.isInteger(user.uid) || user.uid === 0 || !user.home?.startsWith('/')) fail('Run this through sudo as the owner of this server')
 	const poolsDir = join(user.home, 'Pools')
 	const mountOf = (name) => join(poolsDir, name)
+
+	async function scratchRootDir(path, mode) {
+		await fs.mkdir(path, {mode}).catch((error) => {
+			if (error?.code !== 'EEXIST') throw error
+		})
+		const st = await fs.lstat(path)
+		if (st.isSymbolicLink() || !st.isDirectory() || st.uid !== 0 || st.mode & 0o022) fail(`The scratch mount folder ${path} isn’t safe to use.`)
+		if ((st.mode & 0o7777) !== mode) await fs.chmod(path, mode)
+	}
+
+	async function scratchMounted() {
+		return String(await fs.readFile('/proc/mounts', 'utf8')).split('\n').some((line) => line.split(' ')[1] === SCRATCH_MOUNT)
+	}
 
 	async function blockDevices() {
 		const j = JSON.parse(await run('lsblk', ['-J', '-b', '-o', 'NAME,PATH,TYPE,SIZE,ROTA,FSTYPE,LABEL,UUID,MOUNTPOINTS,SERIAL']))
@@ -2047,37 +2068,21 @@ export function createHelper({run = defaultRun, user, fs = liveFs, openSocket = 
 			return 'ok'
 		},
 
-		'scratch-nas-mount': async ([host, share, folder, mountpoint, dataDir, username], stdin) => {
-			const clean = (value, label) => {
-				const text = String(value ?? '').trim()
-				if (!text || text.includes('\0') || text.includes('/') || text.includes('..')) fail(`Enter a valid NAS ${label} for scratch.`)
-				return text
-			}
-			const nasHost = clean(host, 'name')
-			const nasShare = clean(share, 'share')
-			const nasFolder = String(folder ?? '').trim()
-			if (nasFolder && (nasFolder.includes('\0') || nasFolder.split('/').some((part) => !part || part === '.' || part === '..'))) fail('Enter a valid NAS folder for scratch.')
-			const root = String(dataDir ?? '')
-			const point = String(mountpoint ?? '')
-			if (!root.startsWith('/') || root.includes('..') || point !== join(root, 'scratch-nas')) fail('Scratch can mount the NAS only in its own folder.')
-			const nasUser = String(username ?? '').trim()
-			if (!nasUser || nasUser.includes('\0') || nasUser.includes('/') || nasUser.includes('\n')) fail('Enter the NAS username for scratch.')
+		'scratch-nas-mount': async (args, stdin) => {
+			if (args.length !== 3 || args.some((arg) => typeof arg !== 'string')) fail('Usage: scratch-nas-mount HOST SHARE USERNAME')
+			const [host, share, username] = args
+			if (!SCRATCH_HOST.test(host)) fail('Enter a valid NAS name or address for scratch.')
+			if (!SCRATCH_SHARE.test(share) || share.startsWith('-') || share === '.' || share === '..') fail('Enter a valid NAS share for scratch.')
+			if (!SCRATCH_USER.test(username) || username.startsWith('-')) fail('Enter a valid NAS username for scratch.')
 			const password = String(stdin ?? '').replace(/\n$/, '')
 			if (!password) fail('Enter the NAS password for scratch.')
-			const refuseLink = async (path) => {
-				const st = await fs.lstat(path).catch(() => null)
-				if (st?.isSymbolicLink?.() || (st && (st.mode & 0o170000) === 0o120000)) fail('Scratch can’t use a link for the NAS mount.')
-			}
-			await refuseLink(root)
-			await refuseLink(point)
-			await fs.mkdir(point, {recursive: true})
-			await refuseLink(point)
-			await fs.chown(point, user.uid, user.gid)
-			const cred = `${point}.cred`
-			await refuseLink(cred)
-			await fs.writeFile(cred, `username=${nasUser}\npassword=${password}\n`, {mode: 0o600})
-			await refuseLink(cred)
-			const dropCred = () => fs.unlink(cred).catch(() => {})
+			if (/[\r\n\0]/.test(password)) fail('That NAS password isn’t valid.')
+			await scratchRootDir(SCRATCH_ROOT, 0o711)
+			if (await scratchMounted()) fail('A NAS share is already mounted for scratch.')
+			await scratchRootDir(SCRATCH_MOUNT, 0o700)
+			await scratchRootDir(SCRATCH_PRIVATE, 0o700)
+			const cred = join(SCRATCH_PRIVATE, `cred-${randomBytes(8).toString('hex')}`)
+			const fh = await fs.open(cred, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW, 0o600)
 			const onStop = () => {
 				try { unlinkSync(cred) } catch {}
 				process.exit(1)
@@ -2085,27 +2090,24 @@ export function createHelper({run = defaultRun, user, fs = liveFs, openSocket = 
 			process.once('SIGTERM', onStop)
 			process.once('SIGINT', onStop)
 			try {
-				await run('mount', ['-t', 'cifs', `//${nasHost}/${nasShare}`, point, '-o', `credentials=${cred},uid=${user.uid},gid=${user.gid},file_mode=0600,dir_mode=0700`])
+				try {
+					await fh.writeFile(`username=${username}\npassword=${password}\n`)
+				} finally {
+					await fh.close()
+				}
+				await run('mount', ['-t', 'cifs', `//${host}/${share}`, SCRATCH_MOUNT, '-o', `credentials=${cred},uid=${user.uid},gid=${user.gid},file_mode=0600,dir_mode=0700,nosuid,nodev,noexec`])
 			} finally {
 				process.off('SIGTERM', onStop)
 				process.off('SIGINT', onStop)
-				await dropCred()
-			}
-			if (nasFolder) {
-				const dir = join(point, nasFolder)
-				await refuseLink(dir)
-				await fs.mkdir(dir, {recursive: true})
-				await refuseLink(dir)
-				await fs.chown(dir, user.uid, user.gid)
+				await fs.unlink(cred).catch(() => {})
 			}
 			return 'ok'
 		},
 
-		'scratch-nas-umount': async ([mountpoint, dataDir]) => {
-			const root = String(dataDir ?? '')
-			const point = String(mountpoint ?? '')
-			if (!root.startsWith('/') || point !== join(root, 'scratch-nas')) fail('Scratch can unmount only its own NAS folder.')
-			await run('umount', [point]).catch((error) => {
+		'scratch-nas-umount': async (args) => {
+			if (args.length) fail('Usage: scratch-nas-umount')
+			if (!(await scratchMounted())) return 'ok'
+			await run('umount', [SCRATCH_MOUNT]).catch((error) => {
 				if (!/not mounted/.test(String(error?.message ?? error))) throw error
 			})
 			return 'ok'

@@ -33,6 +33,7 @@ import {
 	s3ProviderLabel,
 } from './s3.mjs'
 import {joinedLinuxDestination} from './backupDest.mjs'
+import {NAS_HOST, NAS_NAME, cleanNas} from './nas.mjs'
 import {RpcError} from './rpc.mjs'
 import {stoppedMessage} from './exec-error.mjs'
 
@@ -50,9 +51,8 @@ export const RESTIC_SHA256 = {
 }
 const resticUrl = (arch) => `https://github.com/restic/restic/releases/download/v${RESTIC_VERSION}/restic_${RESTIC_VERSION}_linux_${arch}.bz2`
 
-const HOST = /^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,62})(?:\.[A-Za-z0-9-]{1,63})*|\d{1,3}(?:\.\d{1,3}){3})$/
-const NAME = /^[^\\/:*?"<>|\x00-\x1f]{1,80}$/
-const USER = /^[^\x00-\x1f"]{1,128}$/
+const HOST = NAS_HOST
+const NAME = NAS_NAME
 const SNAPSHOT = /^[0-9a-f]{8,64}$/
 const APP_ID = /^[a-z0-9][a-z0-9-]{0,63}$/
 
@@ -481,26 +481,6 @@ export function createBackups({dataDir, home = os.homedir(), serverDataDir = joi
 		return run(path, args, {env, onLine, timeout})
 	}
 
-	function cleanNas(input = {}, {needShare = true} = {}) {
-		let host = String(input.host ?? '').trim().replace(/^smb:\/\//i, '').replace(/^\\\\/, '').replace(/[\\/].*$/, '')
-		let port = input.port == null || input.port === '' ? null : Number(input.port)
-		const hp = /^(.+):(\d{1,5})$/.exec(host)
-		if (hp) [host, port] = [hp[1], Number(hp[2])]
-		if (!HOST.test(host)) throw new RpcError('BAD_REQUEST', 'Enter the NAS’s name or address, like nas.local or 192.168.1.20')
-		if (port != null && !(Number.isInteger(port) && port > 0 && port < 65536)) throw new RpcError('BAD_REQUEST', 'That port isn’t valid')
-		const username = String(input.username ?? '').trim()
-		if (!USER.test(username)) throw new RpcError('BAD_REQUEST', 'Enter the NAS account’s username')
-		const domain = String(input.domain ?? '').trim()
-		if (domain && !USER.test(domain)) throw new RpcError('BAD_REQUEST', 'That workgroup isn’t valid')
-		const share = String(input.share ?? '').trim()
-		if (needShare && !NAME.test(share)) throw new RpcError('BAD_REQUEST', 'Choose a share on the NAS')
-		const folder = String(input.folder ?? 'Omarchy Server')
-			.split('/')
-			.map((p) => p.trim())
-			.filter(Boolean)
-		if (needShare && (!folder.length || folder.length > 6 || folder.some((p) => !NAME.test(p) || p === '.' || p === '..'))) throw new RpcError('BAD_REQUEST', 'Name the folder with letters, numbers and spaces')
-		return {host, ...(port ? {port} : {}), share, folder: folder.join('/'), username, ...(domain ? {domain} : {})}
-	}
 	async function smb(nas, password, {share = nas.share, lines = [], list = false, timeout = 6 * 60 * 60_000} = {}) {
 		if (typeof password !== 'string' || /[\r\n]/.test(password)) throw new RpcError('BAD_REQUEST', 'That password isn’t valid')
 		const auth = join(dir, `smb-auth-${randomBytes(6).toString('hex')}`)
@@ -642,6 +622,12 @@ export function createBackups({dataDir, home = os.homedir(), serverDataDir = joi
 		join(dataDir, 'connect'),
 		join(dataDir, 'tls'),
 		join(dataDir, 'assistant'),
+		join(dataDir, 'scratch-nas'),
+		join(dataDir, 'scratch-nas.cred'),
+		join(dataDir, 'resource-scratch-secret.json'),
+		join(dataDir, 'resource-scratch-smb.auth'),
+		join(dataDir, 'resource-scratch-smb-auth-*'),
+		join(dataDir, 'resource-ledger.json'),
 		join(dataDir, 'machines', '**', '*.qcow2'),
 		join(dataDir, 'machines', '**', '*.img'),
 		join(dataDir, 'machines', '**', '*.iso'),

@@ -352,7 +352,7 @@ test('settings backups leave out connect, tls, and assistant but keep the rest o
 		assert.ok(settings, 'settings snapshot was not saved')
 		const excludes = []
 		for (let i = 0; i < settings.length; i++) if (settings[i] === '--exclude') excludes.push(settings[i + 1])
-		for (const name of ['connect', 'tls', 'assistant']) {
+		for (const name of ['connect', 'tls', 'assistant', 'scratch-nas', 'scratch-nas.cred', 'resource-scratch-secret.json', 'resource-scratch-smb.auth', 'resource-scratch-smb-auth-*', 'resource-ledger.json']) {
 			assert.ok(excludes.includes(join(dataDir, name)), `${name} was not excluded`)
 		}
 		const covers = (file) => excludes.some((p) => file === p || file.startsWith(`${p}/`))

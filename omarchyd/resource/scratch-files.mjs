@@ -1,14 +1,17 @@
 import {execFile, spawn} from 'node:child_process'
+import {randomBytes} from 'node:crypto'
 import {createReadStream, createWriteStream} from 'node:fs'
-import {mkdir, open, readFile, rename, rm, stat, writeFile} from 'node:fs/promises'
+import {lstat, mkdir, open, readdir, readFile, realpath, rename, rm, stat} from 'node:fs/promises'
 import {basename, join} from 'node:path'
-import {lstat, realpath} from 'node:fs/promises'
 import {promisify} from 'node:util'
 
+import {checkNasPassword, cleanMountNas} from '../nas.mjs'
 import {RpcError} from '../rpc.mjs'
 
 const exec = promisify(execFile)
 const HELPER = '/usr/local/libexec/omarchy-server/helper.mjs'
+export const NAS_SCRATCH_MOUNT = '/run/omarchy-server-scratch/share'
+const SMB_AUTH_PREFIX = 'resource-scratch-smb-auth-'
 export const SCRATCH_CHUNK = 256 * 1024
 const SAFE_NAME = /^[A-Za-z0-9._-]{1,180}$/
 
@@ -44,22 +47,21 @@ function unescapeMount(value) {
 	return String(value ?? '').replace(/\\([0-7]{3})/g, (_, oct) => String.fromCharCode(parseInt(oct, 8)))
 }
 
-async function mountedSource(mountpoint) {
-	const text = await readFile('/proc/mounts', 'utf8').catch(() => '')
+async function readMountedSource(mountpoint) {
+	const text = await readFile('/proc/mounts', 'utf8')
+	let source = ''
 	for (const line of text.split('\n')) {
 		const [dev, point] = line.split(' ')
-		if (unescapeMount(point) === mountpoint) return unescapeMount(dev)
+		if (unescapeMount(point) === mountpoint) source = unescapeMount(dev)
 	}
-	return ''
+	return source
 }
 
-function scratchFolder(folder) {
-	const text = String(folder ?? '').trim()
-	if (!text) return ''
-	if (text.includes('\0') || text.startsWith('/') || text.split('/').some((part) => !part || part === '.' || part === '..')) {
-		throw new RpcError('BAD_REQUEST', 'Enter a valid NAS folder for scratch.')
-	}
-	return text
+async function callHelper(run, verb, args = [], input) {
+	const argv = ['-n', HELPER, verb, ...args]
+	if (run) await run('sudo', argv, input === undefined ? undefined : {input})
+	else if (input === undefined) await exec('sudo', argv, {timeout: 30_000})
+	else await sudoWithInput(argv, input)
 }
 
 async function safeScratchDir(mountpoint, folder) {
@@ -81,33 +83,57 @@ async function safeScratchDir(mountpoint, folder) {
 	return dir
 }
 
-async function helperMount({place, password, dataDir, run}) {
-	const mountpoint = join(dataDir, 'scratch-nas')
-	const folder = scratchFolder(place.folder)
-	const dir = folder ? join(mountpoint, folder) : mountpoint
-	const source = `//${place.host}/${place.share}`
-	const call = async (args, input) => {
-		if (run) await run('sudo', args, input === undefined ? undefined : {input})
-		else if (input === undefined) await exec('sudo', args, {timeout: 30_000})
-		else await sudoWithInput(args, input)
-	}
+export async function mountNasScratch({place, password, run, mountpoint = NAS_SCRATCH_MOUNT, mountedSource = readMountedSource}) {
+	const {host, share, folder, username} = cleanMountNas(place)
+	const source = `//${host}/${share}`
+	const cannot = () => new RpcError('PRECONDITION_FAILED', 'This server can’t mount the NAS scratch place. Run the installer again.')
+	let current
 	try {
-		const current = await mountedSource(mountpoint)
-		if (current === source) return safeScratchDir(mountpoint, folder)
-		if (current) await call(['-n', HELPER, 'scratch-nas-umount', mountpoint, dataDir])
-		await mkdir(mountpoint, {recursive: true, mode: 0o700})
-		await call(['-n', HELPER, 'scratch-nas-mount', place.host, place.share, place.folder || '', mountpoint, dataDir, place.username || ''], `${password ?? ''}\n`)
-	} catch (error) {
-		throw new RpcError('PRECONDITION_FAILED', 'This server can’t mount the NAS scratch place. Run the installer again.')
+		current = await mountedSource(mountpoint)
+		if (current !== source) {
+			if (current) await callHelper(run, 'scratch-nas-umount')
+			await callHelper(run, 'scratch-nas-mount', [host, share, username], `${checkNasPassword(password ?? '')}\n`)
+			current = await mountedSource(mountpoint)
+		}
+	} catch {
+		throw cannot()
 	}
-	if ((await mountedSource(mountpoint)) !== source && (await mountedSource(mountpoint)) !== '') {
-		throw new RpcError('PRECONDITION_FAILED', 'This server can’t mount the NAS scratch place. Run the installer again.')
-	}
+	if (current !== source) throw cannot()
 	return safeScratchDir(mountpoint, folder)
 }
 
-export async function mountNasScratch(input) {
-	return helperMount(input)
+export async function unmountNasScratch({run, mountpoint = NAS_SCRATCH_MOUNT, mountedSource = readMountedSource} = {}) {
+	try {
+		if (await mountedSource(mountpoint)) await callHelper(run, 'scratch-nas-umount')
+	} catch (error) {
+		throw new RpcError('PRECONDITION_FAILED', `This server can’t unmount the NAS scratch place. ${String(error?.stderr || error?.message || error).trim()}`.trim())
+	}
+}
+
+export async function runScratchSmb({place, password, dataDir, command, run, timeout = 60_000}) {
+	const {host, share, username} = cleanMountNas(place)
+	const auth = join(dataDir, `${SMB_AUTH_PREFIX}${randomBytes(8).toString('hex')}`)
+	const body = `username=${username}\npassword=${checkNasPassword(password ?? '')}\n`
+	const fh = await open(auth, 'wx', 0o600)
+	try {
+		try {
+			await fh.writeFile(body)
+		} finally {
+			await fh.close()
+		}
+		const args = [`//${host}/${share}`, '-A', auth, '-c', command]
+		const out = run ? await run('smbclient', args) : await exec('smbclient', args, {timeout})
+		return String(out?.stdout ?? out ?? '')
+	} finally {
+		await rm(auth, {force: true})
+	}
+}
+
+export async function removeStaleSmbAuth(dataDir) {
+	const names = await readdir(dataDir).catch(() => [])
+	for (const name of names) {
+		if (name === 'resource-scratch-smb.auth' || name.startsWith(SMB_AUTH_PREFIX)) await rm(join(dataDir, name), {force: true}).catch(() => {})
+	}
 }
 
 function joinedScratch({place, connector}) {
@@ -221,12 +247,8 @@ export async function publishScratchFile({place, password, localPath, name, data
 	if (!place || place.kind === 'none' || place.kind === 'server') return localPath
 	const file = name || basename(localPath)
 	if (place.kind === 'nas') {
-		const auth = join(dataDir, 'resource-scratch-smb.auth')
-		await writeFile(auth, `username=${place.username}\npassword=${password}\n`, {mode: 0o600})
 		const remote = place.folder ? `${place.folder}/${file}` : file
-		const args = [`//${place.host}/${place.share}`, '-A', auth, '-c', `put ${localPath} ${remote}`]
-		if (run) await run('smbclient', args)
-		else await exec('smbclient', args, {timeout: 60_000})
+		await runScratchSmb({place, password, dataDir, command: `put ${localPath} ${remote}`, run})
 		return remote
 	}
 	if (place.kind === 'joined') {
@@ -245,15 +267,12 @@ export async function ensureScratchDir(place) {
 	if (place?.kind === 'server' && place.path) await mkdir(place.path, {recursive: true, mode: 0o700})
 }
 
-export async function deleteScratchFile({place, password, name, dataDir, dropJoined, run}) {
+export async function deleteScratchFile({place, password, name, dataDir, dropJoined, mountNas, run}) {
 	if (!place || place.kind === 'none' || place.kind === 'server' || !name) return
 	if (place.kind === 'nas') {
-		const auth = join(dataDir, 'resource-scratch-smb.auth')
-		await writeFile(auth, `username=${place.username}\npassword=${password}\n`, {mode: 0o600})
-		const remote = place.folder ? `${place.folder}/${name}` : name
-		const args = [`//${place.host}/${place.share}`, '-A', auth, '-c', `del ${remote}`]
-		if (run) await run('smbclient', args)
-		else await exec('smbclient', args, {timeout: 60_000})
+		const file = scratchName(name)
+		const work = await openScratchWork({place, password, dataDir, mountNas, run})
+		await rm(join(work.dir, file), {force: true})
 		return
 	}
 	if (place.kind === 'joined' && dropJoined) await dropJoined(place.computerId, join(place.path, name))

@@ -534,7 +534,8 @@ export function createMachines({dataDir, catalogUrl = CATALOG_URL, fetchImpl = f
 			password: resourceScratchSecret?.() ?? '',
 			name,
 			dataDir,
-			run: (cmd, args) => run(cmd, args),
+			mountNas: mountScratchNas,
+			run,
 			dropJoined: async (computerId, path) => {
 				const place = scratchPlace()
 				if (connector?.call && place?.kind === 'joined') {
