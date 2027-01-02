@@ -1074,6 +1074,57 @@ function installSizeOf(v) {
 	return v
 }
 
+const IMAGE_LOOKUP_MS = 5_000
+const IMAGE_LOOKUPS_MS = 8_000
+const IMAGE_LOOKUP_CONCURRENCY = 8
+const IMAGE_SIZE_TTL_MS = 60 * 60_000
+const IMAGE_MISS_TTL_MS = 60_000
+const OCI_ARCH = {x64: 'amd64', arm64: 'arm64'}
+const GO_ESCAPES = {a: '\x07', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v'}
+
+function parseManifest(text) {
+	try {
+		const doc = JSON.parse(String(text || 'null'))
+		return doc && typeof doc === 'object' ? doc : null
+	} catch {
+		return null
+	}
+}
+
+// Podman refuses a single OCI image in `manifest inspect` but quotes the whole manifest in that error.
+function refusedManifest(error) {
+	const text = String(error?.stderr || error?.message || '')
+	const quoted = /parsing manifest blob "((?:[^"\\]|\\.)*)"/.exec(text)?.[1]
+	if (!quoted) return null
+	return parseManifest(quoted.replace(/\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|.)/g, (_, code) => {
+		if (code.length === 1) return GO_ESCAPES[code] ?? code
+		const point = parseInt(code.slice(1), 16)
+		return point <= 0x10ffff ? String.fromCodePoint(point) : ''
+	}))
+}
+
+function layerBytes(doc) {
+	const layers = Array.isArray(doc?.layers) ? doc.layers : []
+	return layers.reduce((total, layer) => total + Math.max(0, Number(layer?.size) || 0), 0)
+}
+
+function archDigest(doc, arch) {
+	const fits = doc.manifests.filter((m) => m?.platform?.os === 'linux' && m.platform.architecture === arch && /^sha256:[a-f0-9]{64}$/.test(String(m.digest ?? '')))
+	return (fits.find((m) => !m.platform.variant || m.platform.variant === 'v8') ?? fits[0])?.digest ?? ''
+}
+
+function digestRef(image, digest) {
+	return `${image.replace(/@.*$/, '').replace(/:[^/:]+$/, '')}@${digest}`
+}
+
+function within(promise, ms, late) {
+	let timer
+	const expired = new Promise((resolve) => {
+		timer = setTimeout(() => resolve(late), Math.max(0, ms))
+	})
+	return Promise.race([promise, expired]).finally(() => clearTimeout(timer))
+}
+
 function toList(a) {
 	return {...pickFields(a, LIST_FIELDS), ...(Array.isArray(a.gallery) && a.gallery.length ? {shots: a.gallery.length} : {})}
 }
@@ -3656,57 +3707,90 @@ export function createApps({dataDir, home = os.homedir(), webPort = 7780, run = 
 		return total
 	}
 
-	async function imageBytesOf(image) {
-		const local = Number(String(await run('podman', ['image', 'inspect', '--format', '{{.Size}}', String(image)]).catch(() => '')).trim())
-		if (local > 0) return local
-		const raw = await run('podman', ['manifest', 'inspect', String(image)]).catch(() => '')
-		try {
-			const doc = JSON.parse(String(raw || 'null'))
-			const layers = Array.isArray(doc?.layers) ? doc.layers : []
-			const sum = layers.reduce((total, layer) => total + (Number(layer?.size) || 0), 0)
-			if (sum > 0) return sum
-		} catch {
-			return 0
+	const imageArch = OCI_ARCH[process.arch] ?? process.arch
+	const imageSizes = new Map()
+
+	async function lookUpImageBytes(image) {
+		const end = Date.now() + IMAGE_LOOKUP_MS
+		const podman = (args) => {
+			const timeout = end - Date.now()
+			if (timeout <= 0) return Promise.reject(new Error('timed out'))
+			return Promise.resolve().then(() => run('podman', args, {timeout}))
 		}
-		return 0
+		const manifest = (ref) => podman(['manifest', 'inspect', ref]).then(parseManifest, refusedManifest)
+		const measure = async () => {
+			const local = Number(String(await podman(['image', 'inspect', '--format', '{{.Size}}', image]).catch(() => '')).trim())
+			if (local > 0) return local
+			const doc = await manifest(image)
+			if (!Array.isArray(doc?.manifests)) return layerBytes(doc)
+			const digest = archDigest(doc, imageArch)
+			return digest ? layerBytes(await manifest(digestRef(image, digest))) : 0
+		}
+		return within(measure().catch(() => 0), IMAGE_LOOKUP_MS, 0)
+	}
+
+	function imageBytesOf(image) {
+		const now = Date.now()
+		const known = imageSizes.get(image)
+		if (known && known.until > now) return known.size
+		for (const [ref, row] of imageSizes) if (row.until <= now) imageSizes.delete(ref)
+		const row = {until: Infinity}
+		row.size = lookUpImageBytes(image).then((size) => {
+			row.until = Date.now() + (size > 0 ? IMAGE_SIZE_TTL_MS : IMAGE_MISS_TTL_MS)
+			return size
+		})
+		imageSizes.set(image, row)
+		return row.size
+	}
+
+	async function imageSizesOf(images) {
+		const sizes = new Map()
+		const refs = [...new Set(images)]
+		if (!refs.length) return sizes
+		let open = true
+		const all = mapPool(refs, IMAGE_LOOKUP_CONCURRENCY, async (ref) => {
+			if (open) sizes.set(ref, await imageBytesOf(ref))
+		})
+		await within(all, IMAGE_LOOKUPS_MS)
+		open = false
+		return new Map(sizes)
+	}
+
+	async function imagesIn(folder) {
+		const file = folder ? await readFirst(folder, ['compose.omarchy.yml', ...COMPOSE_FILES]).catch(() => null) : null
+		try {
+			const doc = YAML.parse(file?.text ?? '') ?? {}
+			return Object.values(doc.services ?? {}).map((service) => service?.image).filter(Boolean).map(String)
+		} catch {
+			return []
+		}
 	}
 
 	async function installImageBytes(plan) {
-		let total = 0
-		for (const src of plan) {
+		const rows = await Promise.all(plan.map(async (src) => {
 			const known = Number(src.size ?? src.imageBytes ?? 0)
+			return {src, known, images: known > 0 ? [] : await imagesIn(src.folder)}
+		}))
+		const sizes = await imageSizesOf(rows.flatMap((row) => row.images))
+		let total = 0
+		for (const {src, known, images} of rows) {
 			if (known > 0) {
 				total += known
 				continue
 			}
-			const folder = src.folder
-			const file = folder ? await readFirst(folder, ['compose.omarchy.yml', ...COMPOSE_FILES]).catch(() => null) : null
-			const text = file?.text ?? ''
-			let images = []
-			try {
-				const doc = YAML.parse(text) ?? {}
-				images = Object.values(doc.services ?? {}).map((service) => service?.image).filter(Boolean)
-			} catch {
-				images = []
+			const found = images.map((image) => sizes.get(image) || 0)
+			const measured = found.reduce((sum, size) => sum + size, 0)
+			const unknown = images.length ? found.filter((size) => !(size > 0)).length : 1
+			const listed = installSizeOf(src.installSize) ?? 0
+			if (listed > 0 && (unknown || listed > measured)) {
+				total += listed
+				continue
 			}
-			if (!images.length) {
-				const built = await folderBytes(folder)
-				if (built > 0) {
-					total += built
-					continue
-				}
-				if (src.system) continue
-				return 0
-			}
-			for (const image of images) {
-				const size = await imageBytesOf(image)
-				if (size > 0) total += size
-				else {
-					const fallback = await folderBytes(folder)
-					if (!(fallback > 0)) return 0
-					total += fallback
-				}
-			}
+			total += measured
+			if (!unknown) continue
+			const fallback = await folderBytes(src.folder)
+			if (fallback > 0) total += fallback * unknown
+			else if (images.length || !src.system) return 0
 		}
 		return total
 	}

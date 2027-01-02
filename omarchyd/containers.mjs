@@ -1216,7 +1216,7 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 		const hostId = await containerHost(n, input.hostId)
 		if (verb === 'start' && resourceGate && !internalOf(input).resourceResume) {
 			const row = (await list()).find((c) => c.name === n && (c.hostId || 'server') === hostId)
-			const memoryMb = Number(row?.memoryMiB ?? row?.memoryMb) || 1024
+			const memoryMb = (byteSize(row?.memory) ?? 0) / 1024 ** 2 || 1024
 			const job = await resourceGate.hold({operation: 'container.start', machineId: hostId, ...startClaims({memoryMb})})
 			try {
 				return await power(verb)(withInternal(input, {resourceResume: true}))
@@ -1960,32 +1960,41 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 			if (resourceJob) await resourceGate?.finish(resourceJob).catch(() => {})
 		}
 	}
-	async function restoreBackup(input = {}, ctx) {
-		if (resourceGate && !internalOf(input).resourceResume) {
-			const file = String(input.file ?? '')
-			let size = 0
-			try {
-				size = await containerBackupSize('server', file)
-			} catch {
-				size = 0
-			}
-			if (!size && input.hostId && input.hostId !== 'server') {
-				try {
-					size = await containerBackupSize(input.hostId, file)
-				} catch {
-					size = 0
-				}
-			}
-			const job = await resourceGate.hold({operation: 'container.restore', machineId: 'server', ...restoreClaims({backupBytes: size, hostCopy: false, at: await containerAt('server')})})
-			try {
-				const started = await restoreBackup(withInternal(input, {resourceResume: true, resourceJob: job}), ctx)
-				return started
-			} catch (error) {
-				await resourceGate.finish(job).catch(() => {})
-				throw error
+	async function storedContainerSize(host, file) {
+		try {
+			return await containerBackupSize(host, file)
+		} catch (error) {
+			if (error?.code === 'ENOENT' || error?.code === 'NOT_FOUND' || /No such backup/.test(String(error?.message ?? error))) return null
+			throw error
+		}
+	}
+	async function restorableRow(hostId, containerName, dest, file) {
+		await loadBackupMoves().catch(() => {})
+		const rows = finishedDestRows(await listStoredContainerBackups(dest, containerName).catch(() => []), hostId, containerName, dest)
+		const row = rows.find((item) => item.file === file)
+		if (!row) throw new RpcError('NOT_FOUND', 'That backup doesn’t exist')
+		return row
+	}
+	async function restoreProposal({file, containerName, hostId, dest}) {
+		const same = sameBackupSpot(dest, hostId)
+		if (same && hostId === 'server') needBackups()
+		else if (same) await remoteAgent(hostId)
+		const row = same ? null : await restorableRow(hostId, containerName, dest, file)
+		let backupBytes = Number(row?.size ?? row?.sizeBytes) || (await storedContainerSize(dest, file))
+		let hostCopy = false
+		if (row) hostCopy = !(await hostBackupPresent(hostId, file))
+		else if (!backupBytes && isServerDest(dest)) {
+			const remote = await remoteContainerSize(file, {strict: backupBytes === null})
+			if (remote > 0) {
+				backupBytes = remote
+				hostCopy = true
 			}
 		}
-		const {resourceJob} = internalOf(input)
+		if (!row && backupBytes === null) throw new RpcError('NOT_FOUND', 'No such backup')
+		return {operation: 'container.restore', machineId: hostId, ...restoreClaims({backupBytes, hostCopy, at: await containerAt(hostId), copyAt: containerCopyAt(hostId)})}
+	}
+	async function restoreBackup(input = {}, ctx) {
+		const {resourceJob, resourceResume} = internalOf(input)
 		const file = String(input.file ?? '')
 		const m = BACKUP_FILE.exec(file)
 		if (!m) throw new RpcError('BAD_REQUEST', 'No such backup')
@@ -2007,6 +2016,15 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 			throw new RpcError('PRECONDITION_FAILED', error.message)
 		}
 		if (!isServerDest(dest)) assertOwner(ctx)
+		if (resourceGate && !resourceResume) {
+			const job = await resourceGate.hold(await restoreProposal({file, containerName, hostId, dest}))
+			try {
+				return await restoreBackup(withInternal(input, {resourceResume: true, resourceJob: job}), ctx)
+			} catch (error) {
+				await resourceGate.finish(job).catch(() => {})
+				throw error
+			}
+		}
 		if (sameBackupSpot(dest, hostId)) {
 			const restoreConflict = `There’s already a container named ${as}. Restore under a new name, or delete it first.`
 			const release = await holdCopyLock(file)
@@ -2046,9 +2064,7 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 				throw error
 			}
 		}
-		await loadBackupMoves().catch(() => {})
-		const rows = finishedDestRows(await listStoredContainerBackups(dest, containerName).catch(() => []), hostId, containerName, dest)
-		if (!rows.some((row) => row.file === file)) throw new RpcError('NOT_FOUND', 'That backup doesn’t exist')
+		await restorableRow(hostId, containerName, dest, file)
 		const started = await noteBackupMove(ctx?.auth, file, 'copy').catch(() => null)
 		const jobId = started?.id || null
 		if (jobId) {
@@ -3640,9 +3656,12 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 	async function orphanedBackupNotes() {
 		return orphanedBackups()
 	}
-	async function remoteContainerSize(file) {
+	async function remoteContainerSize(file, {strict = false} = {}) {
 		if (!systemStore?.listGuestBackups) return 0
-		const remote = await systemStore.listGuestBackups({kind: 'container'}).catch(() => [])
+		const remote = await systemStore.listGuestBackups({kind: 'container'}).catch((error) => {
+			if (strict) throw error
+			return []
+		})
 		const row = (Array.isArray(remote) ? remote : []).find((item) => (item?.file || item?.id) === file)
 		return Number(row?.sizeBytes ?? row?.size) || 0
 	}
