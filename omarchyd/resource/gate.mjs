@@ -122,22 +122,22 @@ export function createGate({facts, ledger, commit, evaluateOnly, requests = null
 		return {...chosen.verdict, steps: chosen.proposal.steps ?? [chosen.proposal], usesScratch: chosen.useScratch}
 	}
 
-	async function hold(input) {
+	async function hold(input, {admit} = {}) {
 		const replay = requests?.pending()
-		if (!replay) return holdNow(input)
+		if (!replay) return holdNow(input, admit)
 		replay.pending = false
 		const job = ledger.job(replay.id)
 		if (job && sameOperation(job, input)) return job.id
 		await ledger.release(replay.id, 'This request needed different resources when its turn came, so it was checked again.')
 		try {
-			return await holdNow(input)
+			return await holdNow(input, admit)
 		} catch (error) {
 			await drain()
 			throw error
 		}
 	}
 
-	async function holdNow(input) {
+	async function holdNow(input, admit) {
 		const request = requests?.current()
 		let turn = null
 		const onQueue = (jobId) => {
@@ -146,7 +146,7 @@ export function createGate({facts, ledger, commit, evaluateOnly, requests = null
 			})
 			turn.catch(() => {})
 		}
-		const options = () => (request ? requests.queueing(request) : {onQueue})
+		const options = () => ({...(request ? requests.queueing(request) : {onQueue}), admit})
 		const result = facts.scanFor && commit.now
 			? await commit.locked(async () => {
 				const {proposal, snap} = await choose(input)

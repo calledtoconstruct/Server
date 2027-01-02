@@ -3836,16 +3836,34 @@ export function createApps({dataDir, home = os.homedir(), webPort = 7780, run = 
 
 	async function install(input, ctx) {
 		if (!resourceGate) return installNow(input, ctx, null)
-		const reserved = {job: await resourceGate.hold(await installNow(input, ctx, null)), taken: false}
+		const reserved = {job: null, taken: false, lan: null}
 		try {
+			const proposal = await installNow(input, ctx, null, reserved)
+			const lan = reserved.lan
+			const admit = (approved) => {
+				const chosen = assertChosenLanName(lan.id, lan.name)
+				if (!approved || reservedLanNames.has(chosen)) return
+				reservedLanNames.set(chosen, lan.id)
+				lan.held = chosen
+			}
+			reserved.job = await (lan ? resourceGate.hold(proposal, {admit}) : resourceGate.hold(proposal))
 			return await installNow(input, ctx, reserved)
 		} catch (error) {
+			dropAdmittedLan(reserved)
 			if (reserved.job && !reserved.taken) await resourceGate.finish(reserved.job).catch(() => {})
 			throw error
+		} finally {
+			dropAdmittedLan(reserved)
 		}
 	}
 
-	async function installNow(input, ctx, reserved) {
+	function dropAdmittedLan({lan}) {
+		if (!lan?.held) return
+		releaseLanName(lan.id, lan.held)
+		lan.held = ''
+	}
+
+	async function installNow(input, ctx, reserved, probe = null) {
 		const target = installTargetId(input?.target)
 		if (target === false) throw new RpcError('BAD_REQUEST', 'That computer can’t take this install.')
 		const id = String(input?.appId ?? '')
@@ -3989,8 +4007,11 @@ export function createApps({dataDir, home = os.homedir(), webPort = 7780, run = 
 			let resourceJob = null
 			try {
 			const lanName = retryLan && input?.lanName == null ? failedSelf.lanName : input?.lanName
-			if (wantLan && probing) assertChosenLanName(id, lanName)
-			else lanHost = wantLan ? await claimChosenLanName(id, lanName) : ''
+			if (wantLan && probing) probe.lan = {id, name: assertChosenLanName(id, lanName), held: ''}
+			else {
+				lanHost = wantLan ? await claimChosenLanName(id, lanName) : ''
+				if (reserved?.lan?.held === lanHost) reserved.lan.held = ''
+			}
 			if (wantLan) await assertAppLanIdentity(id, plan.find((src) => src.id === id)?.name)
 			const missing = [...new Set([...needs.values()].flat())].filter((p) => !granted.has(p))
 			if (missing.length) throw new RpcError('PRECONDITION_FAILED', `Installing needs your permission: ${missing.map((p) => PERMISSIONS[p].label.toLowerCase()).join(', ')}.`)

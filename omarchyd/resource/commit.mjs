@@ -12,11 +12,12 @@ export function createCommit({ledger, facts, buffers, start}) {
 		return locked(() => commitNow(proposal, options))
 	}
 
-	async function commitNow(proposal, {onQueue, manual = false, resume = null, duplicate, scanned = null} = {}) {
+	async function commitNow(proposal, {onQueue, manual = false, resume = null, duplicate, admit, scanned = null} = {}) {
 		const snap = scanned ?? (typeof facts === 'function' ? await facts(stepsOf(proposal), ledger.unfinished()) : facts)
 		const buf = typeof buffers === 'function' ? await buffers() : buffers
 		const verdict = evaluate(proposal, snap, ledger.unfinished(), buf)
 		const existing = duplicate?.()
+		admit?.(!existing && verdict.verdict === 'approve')
 		if (existing) return {...verdict, verdict: 'queue', reasons: verdict.verdict === 'queue' ? verdict.reasons : [queueReason(ledger.unfinished())], jobId: existing}
 		if (verdict.verdict === 'reject') return {...verdict, jobId: null}
 		if (verdict.verdict === 'queue') {
