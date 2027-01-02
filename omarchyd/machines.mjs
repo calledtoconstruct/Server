@@ -6969,6 +6969,11 @@ function domainXml(m, kvm, uuid = '') {
 			await report(false)
 		}
 		await report(true)
+		if (source === 'server' && dest === 'server' && !moveScratchRemote.has(backupId)) {
+			done = total
+			await report(true)
+			return
+		}
 		for (const file of files) {
 			const size = Number(file.size) || 0
 			const base = done
