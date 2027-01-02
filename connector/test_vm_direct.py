@@ -357,7 +357,7 @@ class ScratchFlushTests(Case):
         with mock.patch.object(agent, "DATA_DIR", self.data), mock.patch.object(agent.os, "fsync", fsync):
             found = agent.scratch_hash({"folder": folder, "name": "held.qcow2"})
         self.assertEqual(found, {"sha256": hashlib.sha256(b"held").hexdigest(), "flushed": True})
-        self.assertEqual(sorted(synced), [False, True])
+        self.assertEqual(sorted(synced), [False, True, True])
 
     def test_only_an_unsupported_folder_flush_is_ignored(self):
         folder = os.path.join(self.root, "chosen")
@@ -377,6 +377,32 @@ class ScratchFlushTests(Case):
             with mock.patch.object(agent.os, "fsync", failing(errno.EIO)):
                 with self.assertRaises(OSError):
                     agent.scratch_hash(args)
+
+    def test_the_folder_holding_modc_scratch_is_flushed_too(self):
+        folder = os.path.join(self.root, "chosen")
+        self.put(os.path.join(folder, "modc-scratch", "held.qcow2"), b"held")
+        args = {"folder": folder, "name": "held.qcow2"}
+        synced = []
+
+        def flushing(code=None):
+            def fsync(fd):
+                if os.path.samestat(os.fstat(fd), os.stat(folder)):
+                    synced.append(fd)
+                    if code:
+                        raise OSError(code, os.strerror(code))
+            return fsync
+
+        with mock.patch.object(agent, "DATA_DIR", self.data):
+            with mock.patch.object(agent.os, "fsync", flushing()):
+                self.assertIs(agent.scratch_hash(args)["flushed"], True)
+            self.assertEqual(len(synced), 1)
+            for code in (errno.EINVAL, errno.ENOTSUP):
+                with mock.patch.object(agent.os, "fsync", flushing(code)):
+                    self.assertIs(agent.scratch_hash(args)["flushed"], True)
+            for code in (errno.EIO, errno.EACCES):
+                with mock.patch.object(agent.os, "fsync", flushing(code)):
+                    with self.assertRaises(OSError):
+                        agent.scratch_hash(args)
 
 
 if __name__ == "__main__":

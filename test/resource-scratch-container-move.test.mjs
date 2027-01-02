@@ -73,7 +73,7 @@ test('a container move writes its copy on scratch only when that step needs it',
 	assert.equal(moved.leftoverScratch.length, 0)
 })
 
-test('a failed container move keeps the scratch copy', async () => {
+test('a container move that fails before removing its source drops the scratch copy', async () => {
 	const root = await mkdtemp(join(os.tmpdir(), 'ct-scratch-fail-'))
 	const backups = join(root, 'backups')
 	const scratch = join(root, 'scratch')
@@ -113,7 +113,7 @@ test('a failed container move keeps the scratch copy', async () => {
 	})
 	try {
 		await assert.rejects(containers.procedures['containers.move'].run({name: 'web', toHostId: B, mode: 'offline'}))
-		assert.equal((await readdir(join(scratch, 'modc-scratch'))).length > 0, true)
+		assert.deepEqual(await readdir(join(scratch, 'modc-scratch')), [])
 	} finally {
 		await rm(root, {recursive: true, force: true})
 	}

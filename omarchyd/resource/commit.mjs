@@ -29,10 +29,11 @@ export function createCommit({ledger, facts, buffers, start}) {
 		return {...verdict, jobId: job.id}
 	}
 
-	async function finishStep(jobId) {
+	async function finishStep(jobId, count = 1) {
+		if (!Number.isInteger(count) || count < 1) throw new RangeError('finishStep needs a positive whole number of steps')
 		const row = ledger.job(jobId)
 		if (!row || row.state !== 'running') return null
-		const nextIndex = (Number(row.stepIndex) || 0) + 1
+		const nextIndex = (Number(row.stepIndex) || 0) + count
 		if (nextIndex >= (row.steps?.length || 1)) {
 			await ledger.confirm(jobId)
 			return {verdict: 'approve', jobId, done: true}
@@ -43,7 +44,7 @@ export function createCommit({ledger, facts, buffers, start}) {
 		if (row.state !== 'running') return null
 		const verdict = evaluate({steps: row.steps.slice(nextIndex)}, snap, others(), buf)
 		if (verdict.verdict !== 'approve') return {...verdict, jobId, done: false}
-		const job = await ledger.advanceStep(jobId, {facts: snap})
+		const job = await ledger.advanceStep(jobId, {facts: snap, count})
 		if (start) await start(job)
 		return {verdict: 'approve', jobId, done: false}
 	}

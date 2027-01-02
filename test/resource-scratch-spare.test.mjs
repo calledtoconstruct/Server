@@ -764,7 +764,7 @@ test('an exchange flushes folders before it removes originals or held copies', a
 })
 
 test('a folder that fails to flush stops the exchange unless flushing is unsupported', async (t) => {
-	for (const pick of [heldDir, (env) => dirname(heldDir(env)), (env) => dirname(env.files[0])]) {
+	for (const [pick, kept] of [[heldDir, 0], [(env) => dirname(heldDir(env)), 0], [(env) => dirname(env.files[0]), 4]]) {
 		const env = await exchangeEnv(t, {local: true})
 		await t.test('EIO', async (s) => {
 			await watchSyncs(s, (path) => {
@@ -773,7 +773,7 @@ test('a folder that fails to flush stops the exchange unless flushing is unsuppo
 			await assert.rejects(env.exchange(), /EIO/)
 		})
 		assertSameBytes(env.now(), env.before)
-		assert.equal(readdirSync(heldDir(env)).length, 4)
+		assert.equal(existsSync(heldDir(env)) ? readdirSync(heldDir(env)).length : 0, kept)
 	}
 	for (const code of ['EINVAL', 'ENOTSUP']) {
 		const env = await exchangeEnv(t, {local: true})

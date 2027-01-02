@@ -708,6 +708,23 @@ export async function openScratchWork({place, guest, password, dataDir, connecto
 	return null
 }
 
+export async function scratchLocation(work, names, connector) {
+	if (work.kind !== 'joined') return join(work.dir, names.length === 1 ? names[0] : '')
+	const id = work.streamEndpoint?.(names[0])?.id
+	const listed = await Promise.resolve().then(() => connector?.list?.()).catch(() => null)
+	const host = (Array.isArray(listed) ? listed : []).find((row) => row?.id === id)?.name || id || 'the scratch computer'
+	return `${join(work.folder, SCRATCH_SUBFOLDER)} on ${host} (${names.join(', ')})`
+}
+
+export async function unresolveJob(gate, jobId, note, outer) {
+	try {
+		if (outer) await outer(note)
+		else if (jobId) await gate?.unresolve?.(jobId, note)
+	} catch (error) {
+		console.error('[omarchyd] resource job', error?.message ?? error)
+	}
+}
+
 export async function deleteScratchFile({place, password, name, dataDir, dropJoined, mountNas, run}) {
 	if (!place || place.kind === 'none' || place.kind === 'server' || !name) return
 	if (place.kind === 'nas') {

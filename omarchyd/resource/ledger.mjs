@@ -206,11 +206,11 @@ export function createLedger({file}) {
 		return structuredClone(row)
 	}
 
-	async function advanceStep(id, {facts = null} = {}) {
+	async function advanceStep(id, {facts = null, count = 1} = {}) {
 		const row = job(id)
 		if (!row) return null
 		state.promises = state.promises.filter((promise) => promise.jobId !== id)
-		row.stepIndex = (Number(row.stepIndex) || 0) + 1
+		row.stepIndex = (Number(row.stepIndex) || 0) + count
 		row.state = 'running'
 		promise(id, row.steps?.[row.stepIndex], facts)
 		await save()

@@ -138,7 +138,7 @@ test('a joined scratch create writes the download on the joined computer, not un
 	}
 })
 
-test('a failed joined scratch create keeps the scratch download', async () => {
+test('a failed joined scratch create clears the scratch download', async () => {
 	const writes = []
 	const deletes = []
 	const connector = {
@@ -164,10 +164,9 @@ test('a failed joined scratch create keeps the scratch download', async () => {
 	try {
 		await env.machines.ready
 		await env.machines.procedures['machines.create'].run({name: 'Box', osId: 'testos-amd64', cores: 1, memoryGb: 1, diskSizeGb: 10, username: 'chris', password: 'hunter2', connector: false})
-		await waitFor(async () => writes.some((name) => name.startsWith('testos-amd64')))
-		await new Promise((resolve) => setTimeout(resolve, 200))
+		await waitFor(async () => deletes.length > 0)
 		assert.equal(writes.some((name) => name.startsWith('testos-amd64')), true)
-		assert.equal(deletes.length, 0)
+		assert.equal(deletes.includes('testos-amd64.qcow2'), true)
 	} finally {
 		env.fixture.close()
 		await rm(env.root, {recursive: true, force: true})

@@ -266,7 +266,7 @@ test('an exchange verifies its scratch copies with the connector’s hash', asyn
 
 const WEB = {name: 'web', type: 'container', status: 'Stopped', config: {}, devices: {}, expanded_devices: {root: {type: 'disk', path: '/', size: '8GiB'}}}
 
-async function containerEnv(t, {channel = fakeChannel(), exit = 0, failRestore = false} = {}) {
+async function containerEnv(t, {channel = fakeChannel(), exit = 0, failDelete = false} = {}) {
 	const root = await tempDir(t)
 	const backups = join(root, 'backups')
 	const bin = join(root, 'bin')
@@ -290,6 +290,7 @@ async function containerEnv(t, {channel = fakeChannel(), exit = 0, failRestore =
 			if (args[0] === 'list') return JSON.stringify([WEB])
 			if (args[0] === 'info') return JSON.stringify({environment: {server_version: '6.8'}})
 			if (args[0] === 'project' && args[1] === 'get') return 'allow\n'
+			if (args[0] === 'delete' && failDelete) throw new Error('delete refused')
 			return ''
 		},
 		connector: {
@@ -309,7 +310,6 @@ async function containerEnv(t, {channel = fakeChannel(), exit = 0, failRestore =
 				if (verb === 'lxc-backup-chunk') return JSON.stringify(channel.slice(key(id, args.file), args.offset, args.length))
 				if (verb === 'lxc-restore-backup') {
 					Object.assign(landed, {file: args.file, body: channel.files.get(key(id, args.file)), side: String(channel.files.get(key(id, `${args.file}.sha256`)))})
-					if (failRestore) throw new Error('restore refused')
 				}
 				return JSON.stringify({ok: true})
 			},
@@ -347,8 +347,8 @@ test('a container export stops when scratch refuses the write', {timeout: 15000}
 })
 
 test('checking a kept container scratch copy uses the connector’s hash', {timeout: 15000}, async (t) => {
-	const env = await containerEnv(t, {failRestore: true})
-	await assert.rejects(env.move(), /restore refused/)
+	const env = await containerEnv(t, {failDelete: true})
+	await assert.rejects(env.move(), /delete refused/)
 	await writeFile(join(env.backups, env.landed.file), 'x')
 	env.channel.files.set(env.channel.scratchKey(HOLD, `${env.landed.file}.sha256`), Buffer.from(`${'0'.repeat(64)}\n`))
 	env.channel.calls.length = 0

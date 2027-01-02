@@ -39,7 +39,7 @@ import {
 import {RpcError} from './rpc.mjs'
 import {backupClaims, claimAt, containerCreateClaims, diskClaims, moveClaims, moveWorkClaims, resizeClaims, restoreClaims, startClaims} from './resource/claims.mjs'
 import {internalOf, withInternal} from './resource/internal.mjs'
-import {openScratchWork, relayStream, scratchSha256, writeScratchStream} from './resource/scratch-files.mjs'
+import {openScratchWork, relayStream, scratchLocation, scratchSha256, unresolveJob, writeScratchStream} from './resource/scratch-files.mjs'
 import {handOff, startGate} from './guest-handoff.mjs'
 import {buildMovePreview, combineLiveCapabilities, connectorEndsCurrent, incusLiveCapability} from './guest-move.mjs'
 import {containerCpuFit, parseCpuFlags} from './guest-cpu.mjs'
@@ -4774,6 +4774,8 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 		let frozen = false
 		let connectorMoved = false
 		let movedOk = false
+		let exporting = false
+		let removalTried = false
 		let jobId = null
 		const copied = []
 		const note = async (step, done = 0, total = 0) => {
@@ -4824,6 +4826,7 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 				else await remoteDo(source, 'lxc-stop', {name: n}, 120_000)
 			}
 			await note('Saving a copy')
+			exporting = true
 			if (source === 'server') {
 				const remote = moveScratchRemote.get(file)
 				if (remote) await streamExportToJoined(n, file, remote)
@@ -4888,9 +4891,13 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 			}
 			if (source === 'server') {
 				const lan = await localLanMeta(n)
+				removalTried = true
 				await incus(['delete', n, '--force'])
 				if (lan.lanIdentity) await dropMacvlan(lan.lanMacvlan || macvlanName(n))
-			} else await remoteDo(source, 'lxc-delete', {name: n}, 120_000)
+			} else {
+				removalTried = true
+				await remoteDo(source, 'lxc-delete', {name: n}, 120_000)
+			}
 			const fromPace = containerPaceId(n, source)
 			const toPace = containerPaceId(n, dest)
 			if (fromPace && toPace && fromPace !== toPace) await pace?.retarget?.(fromPace, toPace).catch(() => {})
@@ -4921,11 +4928,17 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 			throw backupSetupError(error) ?? (error instanceof RpcError ? error : new RpcError('BAD_GATEWAY', String(error?.message ?? error).slice(0, 300)))
 		} finally {
 			movingContainers.delete(moveKey)
+			const doubtful = useScratch && !movedOk && removalTried
+			if (doubtful) {
+				const kept = moveScratchRemote.get(file) ?? {kind: 'local', dir: moveCopyDirs.get(file)}
+				const where = source === 'server' || dest === 'server' ? await scratchLocation(kept, [file], connector) : `the backups on ${source} (${file})`
+				await unresolveJob(resourceGate, resourceJob, `Moving ${n} failed while removing the original. Its copy is kept in ${where}.`, internal.unresolveMove)
+			}
 			if (resourceJob) await resourceGate.finish(resourceJob).catch(() => {})
 			if (!movedOk && !connectorMoved) dropMovedConnectorHold(holdKey)
-			if (backedUp) {
-				if (movedOk || !useScratch) await dropContainerBackup(source, file)
-				await dropContainerBackup(dest, file)
+			if (backedUp || (useScratch && exporting)) {
+				if (!doubtful) await dropContainerBackup(source, file)
+				if (!doubtful || dest !== 'server') await dropContainerBackup(dest, file)
 			}
 			if (useScratch && moveCopyDirs.has(file)) moveCopyDirs.delete(file)
 		}

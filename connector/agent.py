@@ -8358,7 +8358,7 @@ def _scratch_opened_path(fd, path):
     return path
 
 
-def open_scratch_dir(folder, create=False):
+def open_scratch_dir(folder, create=False, flush_parent=False):
     real = resolve_scratch_folder(folder)
     parent = ScratchDir(real)
     try:
@@ -8392,6 +8392,8 @@ def open_scratch_dir(folder, create=False):
             st = os.fstat(fd)
             _check_scratch_dir(st)
             _tighten_scratch_dir(st, lambda mode: os.fchmod(fd, mode), lambda: os.fstat(fd))
+            if flush_parent:
+                _flush_scratch(parent.fd)
         except BaseException:
             os.close(fd)
             raise
@@ -8509,8 +8511,8 @@ def scratch_write(args):
     return {"ok": True}
 
 
-def _existing_scratch_dir(folder):
-    sdir = open_scratch_dir(folder)
+def _existing_scratch_dir(folder, flush_parent=False):
+    sdir = open_scratch_dir(folder, flush_parent=flush_parent)
     if sdir is None:
         raise RuntimeError(_SCRATCH_MISSING_FILE)
     return sdir
@@ -8553,7 +8555,7 @@ def _flush_scratch(fd):
 def scratch_hash(args):
     args = args or {}
     name = check_scratch_name(args.get("name"))
-    with _existing_scratch_dir(args.get("folder")) as sdir:
+    with _existing_scratch_dir(args.get("folder"), flush_parent=True) as sdir:
         fd = open_scratch_file(sdir, name)
         flushed = sdir.fd is not None
         try:

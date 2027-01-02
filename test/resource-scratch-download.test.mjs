@@ -30,13 +30,17 @@ async function boot({scratchNeeded}) {
 	await new Promise((resolve) => fixture.listen(0, '127.0.0.1', resolve))
 	const url = `http://127.0.0.1:${fixture.address().port}`
 	const converts = []
+	const downloaded = []
 	const machines = createMachines({
 		dataDir,
 		catalogUrl: `file://${catalog}`,
 		fetchImpl: (input) => fetch(String(input).replace('https://example.test', url)),
 		run: async (cmd, args, opts) => {
 			if (cmd === 'openssl') return execFileSync('openssl', args, {input: opts?.input}).toString()
-			if (cmd === 'qemu-img' && args?.[0] === 'convert') converts.push(String(args.at(-1)))
+			if (cmd === 'qemu-img' && args?.[0] === 'convert') {
+				downloaded.push(...await readdir(join(scratch, 'modc-scratch')).catch(() => []))
+				converts.push(String(args.at(-1)))
+			}
 			return ''
 		},
 		kvmDevice: join(root, 'kvm'),
@@ -54,7 +58,7 @@ async function boot({scratchNeeded}) {
 			usesScratch: () => false,
 		},
 	})
-	return {root, dataDir, scratch, fixture, converts, machines}
+	return {root, dataDir, scratch, fixture, converts, downloaded, machines}
 }
 
 test('a saved scratch place stays unused when the create does not need it', async () => {
@@ -79,13 +83,8 @@ test('an uncached image download lands in scratch only when the create needs it'
 		await env.machines.ready
 		await env.machines.procedures['machines.create'].run({name: 'Box', osId: 'testos-amd64', cores: 1, memoryGb: 1, diskSizeGb: 10, username: 'chris', password: 'hunter2', connector: false})
 		const end = Date.now() + 4000
-		let names = []
-		while (Date.now() < end) {
-			names = await readdir(join(env.scratch, 'modc-scratch')).catch(() => [])
-			if (names.some((name) => name.startsWith('testos-amd64'))) break
-			await new Promise((resolve) => setTimeout(resolve, 40))
-		}
-		assert.equal(names.some((name) => name.startsWith('testos-amd64')), true)
+		while (Date.now() < end && !env.converts.length) await new Promise((resolve) => setTimeout(resolve, 40))
+		assert.equal(env.downloaded.some((name) => name.startsWith('testos-amd64')), true)
 		const convertEnd = Date.now() + 4000
 		while (Date.now() < convertEnd && !env.converts.length) await new Promise((resolve) => setTimeout(resolve, 40))
 		assert.deepEqual(await readdir(env.scratch), ['modc-scratch'])
