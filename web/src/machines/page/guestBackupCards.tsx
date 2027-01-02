@@ -36,7 +36,7 @@ function GuestBackupBody({d, hostId}: {d: MachineDetails; hostId?: string}) {
 		void qc.invalidateQueries({queryKey: ['machines.backups', d.id]})
 	}
 	const running = d.tasks.find((t) => t.type === 'backup' && t.status === 'running')
-	useRefreshBackupsWhenDone(d.id, !!running)
+	useRefreshBackupsWhenDone(d.id, d.tasks)
 	const restore = async (backupId: string, name: string) => {
 		if (await confirm({title: 'Restore as a new machine?', body: `A new machine is made from this backup of ${name}. ${d.name} itself isn’t changed.`, confirm: 'Restore', icon: 'restore'}))
 			action.mutate({path: 'machines.restoreBackup', input: {backupId}, done: 'Restoring as a new machine'})

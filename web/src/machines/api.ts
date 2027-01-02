@@ -109,13 +109,13 @@ export const useBackups = (id?: string | null) => {
 	return useQuery({queryKey: ['machines.backups', id ?? 'all'], queryFn: () => query<Backup[]>('machines.backups', id ? {id} : {}), refetchInterval})
 }
 
-export function useRefreshBackupsWhenDone(id: string, running: boolean) {
+export function useRefreshBackupsWhenDone(id: string, tasks: Task[]) {
 	const qc = useQueryClient()
-	const wasRunning = useRef(running)
+	const seen = useRef({id, tasks})
 	useEffect(() => {
-		if (backupEnded(wasRunning.current, running)) void qc.invalidateQueries({queryKey: ['machines.backups', id]})
-		wasRunning.current = running
-	}, [id, running, qc])
+		if (seen.current.id === id && backupEnded(seen.current.tasks, tasks)) void qc.invalidateQueries({queryKey: ['machines.backups', id]})
+		seen.current = {id, tasks}
+	}, [id, tasks, qc])
 }
 
 export function useMachineAction() {
