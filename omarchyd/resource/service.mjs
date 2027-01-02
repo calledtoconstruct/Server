@@ -113,6 +113,38 @@ export async function createResourceService({dataDir, home, listAgents, unmountN
 		return evaluate(proposal, facts.snapshot(), ledger.unfinished(), buffers.snapshot())
 	}
 
+	function jobView(job) {
+		const steps = job.steps ?? []
+		return {
+			id: job.id,
+			state: job.state,
+			operation: steps[0]?.operation ?? null,
+			machineId: job.machineId ?? steps[0]?.machineId ?? null,
+			steps,
+			stepIndex: Number(job.stepIndex) || 0,
+			usesScratch: gate.usesScratch(job.id),
+			...(job.manual ? {manual: true} : {}),
+			...(job.note ? {note: job.note} : {}),
+		}
+	}
+
+	function listJobs() {
+		const {jobs} = ledger.snapshot()
+		const done = (job) => job.state === 'confirmed' || job.state === 'released'
+		return [...jobs.filter((job) => !done(job)), ...jobs.filter(done).reverse()].map(jobView)
+	}
+
+	async function releaseJob(input) {
+		const jobId = input?.jobId
+		if (typeof jobId !== 'string' || !jobId) throw new RpcError('BAD_REQUEST', 'Name the resource job to release.')
+		return jobView(await gate.release(jobId))
+	}
+
+	function refuseHeldScratch() {
+		const held = ledger.unfinished().jobs.some((job) => (job.state === 'running' || job.state === 'queued' || job.state === 'unresolved' || job.state === 'committed') && (job.steps ?? []).some((step) => step.machineId === 'scratch'))
+		if (held) throw new RpcError('PRECONDITION_FAILED', 'Scratch stays until the job that holds the only copy finishes.')
+	}
+
 	return {
 		buffers,
 		scratch,
@@ -123,7 +155,9 @@ export async function createResourceService({dataDir, home, listAgents, unmountN
 		commit,
 		procedures: {
 			'resource.evaluate': {kind: 'query', run: (input) => evaluateProposal(input ?? {})},
-			'resource.commit': {kind: 'mutation', run: (input) => commit(input ?? {})},
+			'resource.commit': {kind: 'mutation', run: (input) => commit(input ?? {}, {manual: true})},
+			'resource.jobs': {kind: 'query', run: listJobs},
+			'resource.release': {kind: 'mutation', run: releaseJob},
 			'resource.facts': {
 				kind: 'query',
 				run: async () => {
@@ -134,10 +168,12 @@ export async function createResourceService({dataDir, home, listAgents, unmountN
 			'resource.buffers.get': {kind: 'query', run: () => buffers.get()},
 			'resource.buffers.set': {kind: 'mutation', run: (input) => buffers.set(input ?? {})},
 			'resource.scratch.get': {kind: 'query', run: () => scratch.get()},
-			'resource.scratch.set': {kind: 'mutation', run: (input) => scratch.set(input ?? {})},
+			'resource.scratch.set': {kind: 'mutation', run: (input) => {
+				refuseHeldScratch()
+				return scratch.set(input ?? {})
+			}},
 			'resource.scratch.clear': {kind: 'mutation', run: () => {
-				const held = ledger.unfinished().jobs.some((job) => (job.state === 'running' || job.state === 'queued' || job.state === 'unresolved' || job.state === 'committed') && (job.steps ?? []).some((step) => step.machineId === 'scratch'))
-				if (held) throw new RpcError('PRECONDITION_FAILED', 'Scratch stays until the job that holds the only copy finishes.')
+				refuseHeldScratch()
 				return scratch.clear()
 			}},
 		},

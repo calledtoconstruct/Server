@@ -82,4 +82,18 @@ describe('scratch procedures', () => {
 		const cleared = await call(owner, 'resource.scratch.clear', {}, 'mutation')
 		assert.match(String(cleared.error?.message ?? ''), /scratch|copy|job/i)
 	})
+
+	test('only the owner can list and release resource jobs', async () => {
+		const listed = await call(owner, 'resource.jobs')
+		const [job] = listed.result.data
+		assert.equal(job.state, 'running')
+		const hidden = await call(member, 'resource.jobs')
+		assert.match(hidden.error.message, /owner/)
+		const denied = await call(member, 'resource.release', {jobId: job.id}, 'mutation')
+		assert.match(denied.error.message, /owner/)
+		const released = await call(owner, 'resource.release', {jobId: job.id}, 'mutation')
+		assert.equal(released.result.data.state, 'released')
+		const cleared = await call(owner, 'resource.scratch.clear', {}, 'mutation')
+		assert.equal(cleared.result.data.kind, 'none')
+	})
 })

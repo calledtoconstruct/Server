@@ -1,4 +1,5 @@
 import {RpcError} from '../rpc.mjs'
+import {holdsQueue} from './evaluate.mjs'
 
 export function createGate({facts, ledger, commit, evaluateOnly}) {
 	const waiters = new Map()
@@ -51,7 +52,7 @@ export function createGate({facts, ledger, commit, evaluateOnly}) {
 		const snap = ledger.unfinished()
 		return {
 			promises: snap.promises,
-			jobs: snap.jobs.filter((job) => job.state === 'running' || job.state === 'unresolved'),
+			jobs: snap.jobs.filter(holdsQueue),
 		}
 	}
 
@@ -85,9 +86,40 @@ export function createGate({facts, ledger, commit, evaluateOnly}) {
 		await drain()
 	}
 
+	async function unresolve(jobId, note) {
+		if (!jobId) return null
+		return ledger.markUnresolved(jobId, note)
+	}
+
+	function locked(fn) {
+		return commit?.locked ? commit.locked(fn) : fn()
+	}
+
+	async function release(jobId) {
+		return locked(async () => {
+			const job = ledger.job(jobId)
+			if (!job) throw new RpcError('NOT_FOUND', 'That resource job doesn’t exist.')
+			const allowed = job.state === 'unresolved' || job.state === 'queued' || (job.state === 'running' && job.manual === true)
+			if (!allowed) {
+				throw new RpcError('PRECONDITION_FAILED', holdsQueue(job) ? 'That job is still running and can’t be released.' : 'That job has already finished.')
+			}
+			let released
+			try {
+				released = await ledger.release(jobId)
+			} finally {
+				const waiter = waiters.get(jobId)
+				if (waiter) {
+					waiters.delete(jobId)
+					waiter.reject(new RpcError('PRECONDITION_FAILED', 'The owner released this queued request.'))
+				}
+			}
+			await drainNow()
+			return released
+		})
+	}
+
 	async function drain() {
-		if (commit?.locked) return commit.locked(drainNow)
-		return drainNow()
+		return locked(drainNow)
 	}
 
 	async function drainNow() {
@@ -116,5 +148,5 @@ export function createGate({facts, ledger, commit, evaluateOnly}) {
 		}
 	}
 
-	return {preview, hold, finish, drain, usesScratch}
+	return {preview, hold, finish, unresolve, release, drain, usesScratch}
 }

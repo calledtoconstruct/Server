@@ -159,3 +159,39 @@ test('claims in one step are counted once for later steps and in the queue', () 
 	assert.equal(evaluate(claims(50, 40), facts(100), ledger, small).verdict, 'reject')
 	assert.equal(evaluate(claims(50, 30), facts(100), ledger, small).verdict, 'queue')
 })
+
+function stuck(steps, promises = [{jobId: 'stuck', machineId: 'server', resource: 'disk', amount: 300}], extra = []) {
+	return {promises, jobs: [{id: 'stuck', state: 'unresolved', stepIndex: 0, steps}, ...extra]}
+}
+
+test('an unresolved job holds the queue and the reason asks for the owner', () => {
+	const verdict = evaluate(claim(100), facts(1000), stuck([claim(300)]), buffers)
+	assert.equal(verdict.verdict, 'queue')
+	assert.match(verdict.reasons[0], /needs the owner’s attention/)
+	const behind = evaluate(claim(100), facts(1000), stuck([claim(300)], undefined, [{id: 'wait', state: 'queued', stepIndex: 0, steps: [claim(50)]}]), buffers)
+	assert.equal(behind.verdict, 'queue')
+	assert.match(behind.reasons[0], /needs the owner’s attention/)
+})
+
+test('an unresolved job keeps its promises subtracted once in the end state', () => {
+	const ledger = stuck([claim(300)])
+	assert.equal(evaluate(claim(600), facts(1000), ledger, buffers).verdict, 'queue')
+	const over = evaluate(claim(601), facts(1000), ledger, buffers)
+	assert.equal(over.verdict, 'reject')
+	assert.match(over.reasons.join(' '), /disk is short/)
+	const mixed = stuck([claim(300)], [
+		{jobId: 'stuck', machineId: 'server', resource: 'disk', amount: 300},
+		{jobId: 'run', machineId: 'server', resource: 'disk', amount: 200},
+	], [{id: 'run', state: 'running', stepIndex: 0, steps: [claim(200)]}])
+	assert.equal(evaluate(claim(400), facts(1000), mixed, buffers).verdict, 'queue')
+	assert.equal(evaluate(claim(401), facts(1000), mixed, buffers).verdict, 'reject')
+})
+
+test('releases an unresolved job has not made are not credited', () => {
+	const clear = {operation: 'guest.clear', machineId: 'server', claims: [], releases: [{resource: 'disk', amount: 800}]}
+	const ledger = stuck([{...claim(300), releases: clear.releases}, clear])
+	assert.equal(evaluate(claim(700), facts(1000), ledger, buffers).verdict, 'reject')
+	assert.equal(evaluate(claim(600), facts(1000), ledger, buffers).verdict, 'queue')
+	const running = {promises: [], jobs: [{...ledger.jobs[0], state: 'running'}]}
+	assert.equal(evaluate(claim(700), facts(1000), running, buffers).verdict, 'queue')
+})

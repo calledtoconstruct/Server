@@ -422,6 +422,8 @@ export const ALLOWED = {
 	'machines.exchange': 'mutation',
 	'resource.evaluate': 'query',
 	'resource.commit': 'mutation',
+	'resource.jobs': 'query',
+	'resource.release': 'mutation',
 	'resource.facts': 'query',
 	'resource.buffers.get': 'query',
 	'resource.buffers.set': 'mutation',

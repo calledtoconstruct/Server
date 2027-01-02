@@ -1,9 +1,11 @@
 import {randomBytes} from 'node:crypto'
 
 import {readJsonState, writeAtomic} from '../atomic.mjs'
+import {holdsQueue} from './evaluate.mjs'
 
 const SECRET = /pass|secret|token|key|credential/i
 const HISTORY = 50
+const NOTE_LENGTH = 400
 
 function clean(value) {
 	if (Array.isArray(value)) return value.map(clean)
@@ -24,6 +26,10 @@ function stepsOf(proposal) {
 		claims: proposal?.claims ?? [],
 		releases: proposal?.releases ?? [],
 	})]
+}
+
+function shortNote(note) {
+	return String(note ?? '').replace(/\s+/g, ' ').trim().slice(0, NOTE_LENGTH)
 }
 
 function finished(row) {
@@ -88,7 +94,7 @@ export function createLedger({file}) {
 		return state.jobs.find((row) => row.id === id) ?? null
 	}
 
-	async function recordApprove(proposal, factsRevision) {
+	async function recordApprove(proposal, factsRevision, {manual = false} = {}) {
 		const steps = stepsOf(proposal)
 		const id = randomBytes(8).toString('hex')
 		const row = {
@@ -98,6 +104,7 @@ export function createLedger({file}) {
 			state: 'running',
 			stepIndex: 0,
 			machineId: steps[0]?.machineId ?? proposal.machineId ?? null,
+			...(manual ? {manual: true} : {}),
 		}
 		state.jobs.push(row)
 		for (const claim of steps[0]?.claims ?? []) {
@@ -107,7 +114,7 @@ export function createLedger({file}) {
 		return structuredClone(row)
 	}
 
-	async function recordQueue(proposal, factsRevision) {
+	async function recordQueue(proposal, factsRevision, {manual = false} = {}) {
 		const steps = stepsOf(proposal)
 		const order = state.jobs.reduce((max, row) => Math.max(max, Number(row.queueOrder) || 0), 0) + 1
 		const row = {
@@ -118,6 +125,7 @@ export function createLedger({file}) {
 			stepIndex: 0,
 			queueOrder: order,
 			machineId: steps[0]?.machineId ?? proposal.machineId ?? null,
+			...(manual ? {manual: true} : {}),
 		}
 		state.jobs.push(row)
 		await save()
@@ -135,7 +143,12 @@ export function createLedger({file}) {
 		return structuredClone(row)
 	}
 
-	function confirm(id) {
+	async function confirm(id) {
+		const row = job(id)
+		if (row?.state === 'unresolved' || row?.state === 'released') {
+			await save()
+			return structuredClone(row)
+		}
 		return settle(id, 'confirmed')
 	}
 
@@ -143,10 +156,14 @@ export function createLedger({file}) {
 		return settle(id, 'released')
 	}
 
-	async function markUnresolved(id) {
+	async function markUnresolved(id, note) {
 		const row = job(id)
 		if (!row) return null
-		row.state = 'unresolved'
+		if (holdsQueue(row)) {
+			row.state = 'unresolved'
+			const text = shortNote(note)
+			if (text) row.note = text
+		}
 		await save()
 		return structuredClone(row)
 	}
@@ -178,7 +195,7 @@ export function createLedger({file}) {
 	}
 
 	function running() {
-		return state.jobs.find((row) => row.state === 'running' || row.state === 'unresolved') ?? null
+		return state.jobs.find(holdsQueue) ?? null
 	}
 
 	function nextQueued() {

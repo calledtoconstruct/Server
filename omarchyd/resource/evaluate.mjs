@@ -62,13 +62,26 @@ function walk(steps, facts, ledger, buffers) {
 	return {ok: true, reasons: []}
 }
 
+export function holdsQueue(job) {
+	return job.state === 'running' || job.state === 'committed' || job.state === 'unresolved'
+}
+
 function ahead(ledger) {
-	return (ledger?.jobs ?? []).filter((job) => job.state === 'running' || job.state === 'queued' || job.state === 'committed')
+	return (ledger?.jobs ?? []).filter((job) => job.state === 'queued' || holdsQueue(job))
+}
+
+function proceeding(ledger) {
+	return ahead(ledger).filter((job) => job.state !== 'unresolved')
+}
+
+function stuckPromises(ledger) {
+	const stuck = new Set(ahead(ledger).filter((job) => job.state === 'unresolved').map((job) => job.id))
+	return (ledger?.promises ?? []).filter((row) => stuck.has(row.jobId))
 }
 
 function unfinished(ledger) {
 	const steps = []
-	for (const job of ahead(ledger)) {
+	for (const job of proceeding(ledger)) {
 		const list = job.steps ?? []
 		const start = job.state === 'running' || job.state === 'committed' ? Number(job.stepIndex) || 0 : 0
 		steps.push(...list.slice(start))
@@ -93,7 +106,7 @@ function interfering(steps, facts, ledger, buffers) {
 
 function applyEndState(facts, ledger) {
 	const next = cloneFacts(facts)
-	for (const job of ahead(ledger)) {
+	for (const job of proceeding(ledger)) {
 		const steps = job.steps ?? []
 		const start = job.state === 'running' || job.state === 'committed' ? Number(job.stepIndex) || 0 : 0
 		for (const step of steps.slice(start)) {
@@ -121,9 +134,11 @@ export function evaluate(proposal, facts, ledger, buffers) {
 	const waiting = ahead(ledger)
 	if (waiting.length) {
 		const future = applyEndState(facts, ledger)
-		const end = walk(steps, future, {promises: []}, buffers)
+		const end = walk(steps, future, {promises: stuckPromises(ledger)}, buffers)
 		if (!end.ok) return {verdict: 'reject', reasons: end.reasons, factsRevision: revision}
-		const reasons = ['This request can proceed only after the jobs ahead of it complete.']
+		const reasons = [waiting.some((job) => job.state === 'unresolved')
+			? 'An earlier job needs the owner’s attention. This request can proceed only after that job is released.'
+			: 'This request can proceed only after the jobs ahead of it complete.']
 		const blocked = interfering(steps, facts, ledger, buffers)
 		if (blocked.length) reasons.push(`It interferes with ${blocked.join(', ')}.`)
 		return {verdict: 'queue', reasons, factsRevision: revision}

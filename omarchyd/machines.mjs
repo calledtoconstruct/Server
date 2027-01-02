@@ -3766,27 +3766,30 @@ function domainXml(m, kvm, uuid = '') {
 		if (resourceGate) {
 			resourceJob = await resourceGate.hold({operation: 'vm.resize', machineId: hostOf(m), ...resizeClaims({currentGb: current, nextGb: sizeGb})})
 		}
-		if (remote) {
-			const inspect = readJson(await remoteCall(hostOf(m), 'vm-inspect', {guestId: m.id}), {})
-			const hit = (Array.isArray(inspect.disks) ? inspect.disks : []).find((x) => basename(String(x?.file ?? '')) === guestFile(d.file))
-			if (typeof hit?.virtualGb === 'number') current = hit.virtualGb
-		} else current = (await diskInfo(d.file)).virtualGb ?? d.sizeGb ?? 0
-		if (sizeGb <= current) {
-			if (resourceJob) await resourceGate.finish(resourceJob).catch(() => {})
-			throw new RpcError('BAD_REQUEST', `Disks can only grow: enter more than ${current} GB`)
-		}
-		return task(m, 'resize-disk', `${d.id} to ${sizeGb} GB`, async () => {
+		try {
 			if (remote) {
-				const args = {guestId: m.id, file: guestFile(d.file), sizeGb}
-				if (await domainOpen(m)) args.target = targets(m.layout).get(d.id)
-				await remoteCall(hostOf(m), 'vm-disk-resize', args)
-			} else if (await domainOpen(m)) await virsh('blockresize', domain(m.id), targets(m.layout).get(d.id), `${sizeGb}G`)
-			else await run('qemu-img', ['resize', d.file, `${sizeGb}G`])
-			d.sizeGb = sizeGb
-			if (d.id === 'disk0') m.diskSizeGb = sizeGb
-			await save()
-			return true
-		}).finally(() => resourceJob ? resourceGate.finish(resourceJob).catch(() => {}) : null)
+				const inspect = readJson(await remoteCall(hostOf(m), 'vm-inspect', {guestId: m.id}), {})
+				const hit = (Array.isArray(inspect.disks) ? inspect.disks : []).find((x) => basename(String(x?.file ?? '')) === guestFile(d.file))
+				if (typeof hit?.virtualGb === 'number') current = hit.virtualGb
+			} else current = (await diskInfo(d.file)).virtualGb ?? d.sizeGb ?? 0
+			if (sizeGb <= current) {
+				throw new RpcError('BAD_REQUEST', `Disks can only grow: enter more than ${current} GB`)
+			}
+			return await task(m, 'resize-disk', `${d.id} to ${sizeGb} GB`, async () => {
+				if (remote) {
+					const args = {guestId: m.id, file: guestFile(d.file), sizeGb}
+					if (await domainOpen(m)) args.target = targets(m.layout).get(d.id)
+					await remoteCall(hostOf(m), 'vm-disk-resize', args)
+				} else if (await domainOpen(m)) await virsh('blockresize', domain(m.id), targets(m.layout).get(d.id), `${sizeGb}G`)
+				else await run('qemu-img', ['resize', d.file, `${sizeGb}G`])
+				d.sizeGb = sizeGb
+				if (d.id === 'disk0') m.diskSizeGb = sizeGb
+				await save()
+				return true
+			})
+		} finally {
+			if (resourceJob) await resourceGate.finish(resourceJob).catch(() => {})
+		}
 	}
 	async function removeDisk(input = {}, ctx) {
 		await ready
@@ -7243,18 +7246,19 @@ function domainXml(m, kvm, uuid = '') {
 		if (resourceGate && !internal.resourceResume && !internal.resourceSequence) {
 			resourceJob = await resourceGate.hold(moveProposal(m, dest))
 		}
+		let wasRunning
 		try {
 		await rememberMoveScratch(`move-${m.id}`, internal.useScratch === true || jobUsesScratch(resourceJob))
 		writable(m)
 		if (isBusy(m.id)) throw new RpcError('CONFLICT', `${m.name} is busy`)
 		if (mode === 'offline') await requireStopped(m, 'move it')
 		if (mode === 'live') await takeFromShutdownWait(m, false, 'it’s being moved to another computer')
+		wasRunning = mode === 'live' && (await liveState(m)) !== 'stopped'
 		} catch (error) {
 			if (resourceJob) await resourceGate.finish(resourceJob).catch(() => {})
 			throw error
 		}
 		const source = hostOf(m)
-		const wasRunning = mode === 'live' && (await liveState(m)) !== 'stopped'
 		const backupId = `move-${m.id}`
 		const savedHost = m.hostId
 		const savedLayout = JSON.parse(JSON.stringify(m.layout))

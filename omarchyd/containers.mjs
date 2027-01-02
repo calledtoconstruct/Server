@@ -1758,7 +1758,12 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 			const row = (await list()).find((c) => c.name === n && (c.hostId || 'server') === hostId)
 			const usedBytes = containerBytes(row) || 1024 ** 3
 			const job = await resourceGate.hold({operation: 'container.backup', machineId: hostId, ...backupClaims({usedBytes, running: String(row?.status ?? '').toLowerCase() === 'running'})})
-			return backup(withInternal(input, {resourceResume: true, resourceJob: job}), ctx)
+			try {
+				return await backup(withInternal(input, {resourceResume: true, resourceJob: job}), ctx)
+			} catch (error) {
+				await resourceGate.finish(job).catch(() => {})
+				throw error
+			}
 		}
 		const {resourceJob} = internalOf(input)
 		const stamp = new Date(now()).toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z')
@@ -4668,6 +4673,8 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 		let preview
 		const internal = internalOf(input)
 		let resourceJob = internal.resourceJob
+		let file
+		let useScratch = false
 		try {
 			preview = await movePreview(withInternal(input, {resourceSequence: internal.resourceSequence}))
 			if (mode === 'live' && !preview.live.ok) throw new RpcError('PRECONDITION_FAILED', preview.live.reason || 'That computer can’t take this container while it is running')
@@ -4680,6 +4687,18 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 				const reason = preview.storage?.rows?.find((row) => row.reason)?.reason
 				throw new RpcError('PRECONDITION_FAILED', reason || 'The new computer isn’t ready for that yet.')
 			}
+			const stamp = new Date(now()).toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z')
+			file = `${n}--${stamp}.tar.gz`
+			useScratch = internal.useScratch === true || jobUsesScratch(resourceJob)
+			if (useScratch) {
+				const scratch = await scratchWork()
+				if (!scratch) throw new RpcError('PRECONDITION_FAILED', 'Scratch is needed for this move, and no scratch place is ready.')
+				if (scratch.kind === 'joined') moveScratchRemote.set(file, scratch)
+				else {
+					await mkdir(scratch.dir, {recursive: true, mode: 0o700})
+					moveCopyDirs.set(file, scratch.dir)
+				}
+			}
 		} catch (error) {
 			movingContainers.delete(moveKey)
 			dropMovedConnectorHold(holdKey)
@@ -4687,18 +4706,6 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 			throw error
 		}
 		const work = (async () => {
-		const stamp = new Date(now()).toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z')
-		const file = `${n}--${stamp}.tar.gz`
-		const useScratch = internal.useScratch === true || jobUsesScratch(resourceJob)
-		if (useScratch) {
-			const work = await scratchWork()
-			if (!work) throw new RpcError('PRECONDITION_FAILED', 'Scratch is needed for this move, and no scratch place is ready.')
-			if (work.kind === 'joined') moveScratchRemote.set(file, work)
-			else {
-				await mkdir(work.dir, {recursive: true, mode: 0o700})
-				moveCopyDirs.set(file, work.dir)
-			}
-		}
 		let backedUp = false
 		let restored = false
 		let sent = false

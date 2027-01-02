@@ -8,21 +8,21 @@ export function createCommit({ledger, facts, buffers, start}) {
 		return run
 	}
 
-	async function commit(proposal, {onQueue} = {}) {
-		return locked(() => commitNow(proposal, onQueue))
+	async function commit(proposal, {onQueue, manual = false} = {}) {
+		return locked(() => commitNow(proposal, onQueue, manual))
 	}
 
-	async function commitNow(proposal, onQueue) {
+	async function commitNow(proposal, onQueue, manual) {
 		const snap = typeof facts === 'function' ? await facts() : facts
 		const buf = typeof buffers === 'function' ? await buffers() : buffers
 		const verdict = evaluate(proposal, snap, ledger.unfinished(), buf)
 		if (verdict.verdict === 'reject') return {...verdict, jobId: null}
 		if (verdict.verdict === 'queue') {
-			const job = await ledger.recordQueue(proposal, verdict.factsRevision)
+			const job = await ledger.recordQueue(proposal, verdict.factsRevision, {manual})
 			onQueue?.(job.id)
 			return {...verdict, jobId: job.id}
 		}
-		const job = await ledger.recordApprove(proposal, verdict.factsRevision)
+		const job = await ledger.recordApprove(proposal, verdict.factsRevision, {manual})
 		if (start) await start(job)
 		return {...verdict, jobId: job.id}
 	}
@@ -37,6 +37,7 @@ export function createCommit({ledger, facts, buffers, start}) {
 		}
 		const snap = typeof facts === 'function' ? await facts() : facts
 		const buf = typeof buffers === 'function' ? await buffers() : buffers
+		if (row.state !== 'running') return null
 		const held = ledger.unfinished()
 		const verdict = evaluate(
 			{steps: row.steps.slice(nextIndex)},
