@@ -22,7 +22,7 @@ import {createQemuAgent} from './qemu-agent.mjs'
 import {pointerLayoutCommand, pointerSpans} from './pointerLayout.mjs'
 import {remoteGuestAgentRun} from './remote-guest-agent.mjs'
 import {RpcError} from './rpc.mjs'
-import {backupClaims, claimAt, createWorkClaims, likeKindClaims, moveClaims, moveWorkClaims, resizeClaims, restoreClaims, startClaims, vmCreateClaims} from './resource/claims.mjs'
+import {backupClaims, claimAt, createWorkClaims, diskClaims, likeKindClaims, moveClaims, moveWorkClaims, resizeClaims, restoreClaims, startClaims, vmCreateClaims} from './resource/claims.mjs'
 import {internalOf, withInternal} from './resource/internal.mjs'
 import {copyAcross, deleteScratchFile, openScratchWork} from './resource/scratch-files.mjs'
 import {inspectDiskImage} from './machine-disk-image.mjs'
@@ -713,7 +713,7 @@ export function createMachines({dataDir, catalogUrl = CATALOG_URL, fetchImpl = f
 		if (!caps.libvirtAvailable) throw new RpcError('PRECONDITION_FAILED', 'Virtual machines need libvirt and QEMU')
 		const name = String(input.name ?? '').trim()
 		if (!name || [...name].length > 64 || !xmlChars(name)) throw new RpcError('BAD_REQUEST', 'Enter a name up to 64 characters')
-		return lock(`create:${name.toLowerCase()}`, async () => {
+		return createHeld(name.toLowerCase(), async (held) => {
 			if (machines.some((m) => m.name.toLowerCase() === name.toLowerCase())) throw new RpcError('CONFLICT', 'A machine with that name already exists')
 			const cores = Number(input.cores)
 			const memoryGb = Number(input.memoryGb)
@@ -725,8 +725,9 @@ export function createMachines({dataDir, catalogUrl = CATALOG_URL, fetchImpl = f
 			if (!Number.isInteger(diskSizeGb) || diskSizeGb < Math.ceil(image.virtualSize / 1024 ** 3) || diskSizeGb > 4096) throw new RpcError('BAD_REQUEST', 'The new disk must fit the image and be no larger than 4096 GB')
 			const fs = await statfs(vmsDir)
 			if (fs.bavail * fs.bsize < image.virtualSize + 1024 ** 3) throw new RpcError('PRECONDITION_FAILED', 'Not enough free space to import that image')
+			if (resourceGate && !held) return {operation: 'vm.import', machineId: 'server', ...diskClaims({bytes: image.virtualSize, at: vmAt('server')})}
 			const source = {name, osId: 'imported', cores, memoryMb: memoryGb * 1024, memoryGb, diskSizeGb, options: {agent: false}, layout: {firmware: input.firmware, machineType: 'q35', nic: 'virtio', video: 'vga', disks: [{id: 'disk0', file: image.real, device: 'disk', bus: 'virtio', format: image.format, sizeGb: diskSizeGb}]}}
-			return adopt(source, {name, keepIds: false, taskType: 'import', copyDisk: async (d, dst) => {
+			return adopt(source, {name, keepIds: false, taskType: 'import', held, copyDisk: async (d, dst) => {
 				const part = `${dst}.part`
 				try {
 					await inspectDiskImage(d.file, run)
@@ -1499,6 +1500,14 @@ function domainXml(m, kvm, uuid = '') {
 		} catch (error) {
 			if (held.job && !held.taken) await resourceGate.finish(held.job).catch(() => {})
 			throw error
+		}
+	}
+
+	function takeHold(held) {
+		if (!held) return () => {}
+		held.taken = true
+		return () => {
+			if (held.job) resourceGate.finish(held.job).catch(() => {})
 		}
 	}
 
@@ -3718,7 +3727,7 @@ function domainXml(m, kvm, uuid = '') {
 		const remote = hostOf(first) !== 'server'
 		if (remote) await requireRemote(first, ctx)
 		const idArg = first.id
-		return lock(`drives:${idArg}`, async () => {
+		const runAdd = async (held) => {
 			const m = find(idArg)
 			writable(m)
 			refuseIfBusy(m)
@@ -3739,6 +3748,7 @@ function domainXml(m, kvm, uuid = '') {
 			if (hostOf(m) !== 'server' && !isSystemPlace(input.placeId)) throw new RpcError('BAD_REQUEST', 'Choosing a drive works for machines on this server only, for now.')
 			const place = hostOf(m) === 'server' ? await resolvePlace(input.placeId) : null
 			if (place?.root && place.free != null && place.free / 1024 ** 3 < 1) throw new RpcError('PRECONDITION_FAILED', `Not enough free space on ${place.name}`)
+			if (resourceGate && !held) return {operation: 'vm.addDisk', machineId: hostOf(m), ...diskClaims({bytes: sizeGb * 1024 ** 3, at: vmAt(hostOf(m), place?.root || join(vmsDir, m.id))})}
 			const id = nextId(m, 'disk')
 			const file = hostOf(m) !== 'server' ? `${id}.qcow2` : join(vmsDir, m.id, `${id}.qcow2`)
 			return task(m, 'add-disk', `${id} ${sizeGb} GB${place?.root ? ` on ${place.name}` : ''}`, async () => {
@@ -3752,7 +3762,16 @@ function domainXml(m, kvm, uuid = '') {
 				await markChanged(m)
 				return {diskId: id}
 			})
-		})
+		}
+		const locked = (held) => lock(`drives:${idArg}`, () => runAdd(held))
+		if (!resourceGate) return locked(null)
+		const held = {job: await resourceGate.hold(await runAdd(null)), taken: false}
+		try {
+			if (remote) await requireRemote(find(idArg), ctx)
+			return await locked(held)
+		} finally {
+			if (held.job) await resourceGate.finish(held.job).catch(() => {})
+		}
 	}
 	async function updateDisk(input = {}, ctx) {
 		await ready
@@ -4219,7 +4238,7 @@ function domainXml(m, kvm, uuid = '') {
 		}
 		return disks
 	}
-	async function adoptOnHost(source, {name, hostId, keepIds, sourceTask, backupId, cloneFrom}) {
+	async function adoptOnHost(source, {name, hostId, keepIds, sourceTask, backupId, cloneFrom, held = null}) {
 		let id
 		do id = randomBytes(4).toString('hex')
 		while (machines.some((x) => x.id === id))
@@ -4265,6 +4284,7 @@ function domainXml(m, kvm, uuid = '') {
 		const previous = liveSource ? busy.get(liveSource.id) : null
 		const sourceHold = liveSource && (!previous || previous.settling) ? {state: 'stopped'} : null
 		if (sourceHold) busy.set(liveSource.id, sourceHold)
+		const releaseHeld = takeHold(held)
 		;(async () => {
 			try {
 				if (backupId) {
@@ -4292,6 +4312,7 @@ function domainXml(m, kvm, uuid = '') {
 				busy.delete(id)
 				if (sourceHold && busy.get(liveSource.id) === sourceHold) busy.delete(liveSource.id)
 				await save().catch(() => {})
+				releaseHeld()
 			}
 		})()
 		return {id}
@@ -5973,7 +5994,7 @@ function domainXml(m, kvm, uuid = '') {
 			}
 		}
 	}
-	async function adopt(source, {name, copyDisk, keepIds, sourceTask, taskType}) {
+	async function adopt(source, {name, copyDisk, keepIds, sourceTask, taskType, held = null}) {
 		let id
 		do id = randomBytes(4).toString('hex')
 		while (machines.some((x) => x.id === id))
@@ -6013,6 +6034,7 @@ function domainXml(m, kvm, uuid = '') {
 		const previous = liveSource ? busy.get(liveSource.id) : null
 		const sourceHold = liveSource && (!previous || previous.settling) ? {state: 'stopped'} : null
 		if (sourceHold) busy.set(liveSource.id, sourceHold)
+		const releaseHeld = takeHold(held)
 		const t = beginTask(m, taskType ?? (keepIds ? 'restore' : 'clone'), source.name)
 		;(async () => {
 			try {
@@ -6076,6 +6098,7 @@ function domainXml(m, kvm, uuid = '') {
 				busy.delete(id)
 				if (sourceHold && busy.get(liveSource.id) === sourceHold) busy.delete(liveSource.id)
 				await save().catch(() => {})
+				releaseHeld()
 			}
 		})()
 		return {id}
@@ -6119,6 +6142,11 @@ function domainXml(m, kvm, uuid = '') {
 	async function restoreProposal(host, backupId, sizedOn = host) {
 		const backupBytes = await backupBytesOf(sizedOn, backupId)
 		return {operation: 'vm.restore', machineId: host === 'server' ? 'server' : host, ...restoreClaims({backupBytes, hostCopy: host !== 'server', at: vmAt(host)})}
+	}
+	async function restoreCopyProposal(host, row, source) {
+		const backupBytes = (await backupBytesOf(isServerDest(source) ? 'server' : source, row.id)) || Number(row.sizeBytes) || 0
+		const copyAt = host === 'server' ? vmAt(host, await backupsDir()) : vmAt(host)
+		return {operation: 'vm.restore', machineId: host, ...restoreClaims({backupBytes, hostCopy: true, at: vmAt(host), copyAt})}
 	}
 	async function restoreFromHostCopy(host, backupId, input, ctx, held = null) {
 		const resourceJob = held ? held.job : resourceGate ? await resourceGate.hold(await restoreProposal(host, backupId)) : null
@@ -6327,6 +6355,9 @@ function domainXml(m, kvm, uuid = '') {
 		}
 	}
 	async function restoreBackup(input = {}, ctx) {
+		return restoreBackupNow(input, ctx, null)
+	}
+	async function restoreBackupNow(input, ctx, held) {
 		await ready
 		const backupId = String(input.backupId ?? '')
 		if (!BACKUP_ID.test(backupId)) throw new RpcError('BAD_REQUEST', 'Bad backup')
@@ -6343,9 +6374,14 @@ function domainXml(m, kvm, uuid = '') {
 			if (!isServerDest(dest)) assertOwner(ctx)
 			if (host !== 'server') await requireRemote(ownerMachine, ctx)
 			const rows = finishedDestRows(await listStoredBackups(dest, ownerMachine.id).catch(() => []), ownerMachine.id, dest)
-			if (!rows.some((row) => row.id === backupId)) throw new RpcError('NOT_FOUND', 'That backup doesn’t exist')
+			const row = rows.find((one) => one.id === backupId)
+			if (!row) throw new RpcError('NOT_FOUND', 'That backup doesn’t exist')
+			if (resourceGate && !held && !sameBackupSpot(dest, host)) return afterHold(await restoreCopyProposal(host, row, dest), (next) => restoreBackupNow(input, ctx, next))
 			if (dest === 'system') await ensureSystemGuestCopy('vm', backupId, join(await backupsDir(), backupId))
-			if (sameBackupSpot(dest, host)) return restoreFromHostCopy(host, backupId, input, ctx)
+			if (sameBackupSpot(dest, host)) {
+				if (held) held.taken = true
+				return restoreFromHostCopy(host, backupId, input, ctx, held)
+			}
 			await dropEarlierFailedRestore(backupId)
 			const started = await noteBackupMove(ctx?.auth, backupId, 'copy').catch(() => null)
 			const jobId = started?.id || null
@@ -6353,13 +6389,16 @@ function domainXml(m, kvm, uuid = '') {
 				backupMoves.set(jobId, {kind: 'vm', machineId: ownerMachine.id, backupId, source: dest, dest: host, mode: 'copy', restore: true, input: {name: input.name}, running: true})
 				await saveBackupMoves().catch(() => {})
 			}
-			runRestoreCopy({machineId: ownerMachine.id, backupId, source: dest, dest: host, auth: ctx?.auth, jobId, input}).catch(() => {})
+			runRestoreCopy({machineId: ownerMachine.id, backupId, source: dest, dest: host, auth: ctx?.auth, jobId, input}).catch(() => {}).finally(takeHold(held))
 			return {backupId}
 		}
 		if (files) {
 			const dir = join(await backupsDir(), backupId)
 			const meta = await readFile(join(dir, 'machine.json'), 'utf8').then(JSON.parse, () => null)
-			if (meta?.machine?.layout) return restoreFromHostCopy('server', backupId, input, ctx)
+			if (meta?.machine?.layout) {
+				if (held) held.taken = true
+				return restoreFromHostCopy('server', backupId, input, ctx, held)
+			}
 		} else if (!connector?.list) throw new RpcError('PRECONDITION_FAILED', 'Your files aren’t available')
 		throw new RpcError('NOT_FOUND', 'That backup doesn’t exist')
 	}
@@ -6382,7 +6421,24 @@ function domainXml(m, kvm, uuid = '') {
 		}
 		return adopt(source, {name, keepIds: false, copyDisk: (d, dst) => run('qemu-img', ['convert', '-f', d.format, '-O', 'qcow2', d.file, dst], {timeout: 12 * 60 * 60_000})})
 	}
+	async function cloneBytes(m) {
+		const known = guestBytes(m)
+		if (known > 0) return known
+		const disks = (m.layout?.disks ?? []).filter((d) => d.device === 'disk')
+		let sizes
+		if (hostOf(m) === 'server') sizes = (await Promise.all(disks.map((d) => diskInfo(d.file)))).map((info) => info.virtualGb)
+		else {
+			const inspect = readJson(await remoteCall(hostOf(m), 'vm-inspect', {guestId: m.id}).catch(() => null), {})
+			const rows = Array.isArray(inspect?.disks) ? inspect.disks : []
+			sizes = disks.map((d) => rows.find((x) => basename(String(x?.file ?? '')) === guestFile(d.file))?.virtualGb)
+		}
+		return (sizes.length ? sizes : [1]).reduce((sum, gb) => sum + (Number(gb) > 0 ? Number(gb) : 1), 0) * 1024 ** 3
+	}
 	async function clone(input = {}, ctx) {
+		if (!resourceGate) return cloneNow(input, ctx, null)
+		return afterHold(await cloneNow(input, ctx, null), (held) => cloneNow(input, ctx, held))
+	}
+	async function cloneNow(input, ctx, held) {
 		await ready
 		const m = find(input.id)
 		const remote = hostOf(m) !== 'server'
@@ -6393,10 +6449,11 @@ function domainXml(m, kvm, uuid = '') {
 		const name = input.name ? String(input.name).trim() : uniqueName(`${m.name} copy`)
 		if (!name || [...name].length > 64 || machines.some((x) => x.name.toLowerCase() === name.toLowerCase())) throw new RpcError('CONFLICT', 'Choose a name no other machine has')
 		if (!xmlChars(name)) throw new RpcError('BAD_REQUEST', 'That name can’t be used')
+		if (resourceGate && !held) return {operation: 'vm.clone', machineId: hostOf(m), ...diskClaims({bytes: await cloneBytes(m), at: vmAt(hostOf(m))})}
 		if (remote) {
 			const sourceTask = beginTask(m, 'clone', name)
 			try {
-				return await adoptOnHost(m, {name, hostId: hostOf(m), keepIds: false, sourceTask: {m, t: sourceTask}, cloneFrom: m})
+				return await adoptOnHost(m, {name, hostId: hostOf(m), keepIds: false, sourceTask: {m, t: sourceTask}, cloneFrom: m, held})
 			} catch (error) {
 				endTask(m, sourceTask, error)
 				await save().catch(() => {})
@@ -6405,7 +6462,7 @@ function domainXml(m, kvm, uuid = '') {
 		}
 		const sourceTask = beginTask(m, 'clone', name)
 		try {
-			return await adopt(m, {name, keepIds: false, sourceTask: {m, t: sourceTask}, copyDisk: (d, dst) => run('qemu-img', ['convert', '-O', 'qcow2', d.file, dst], {timeout: 6 * 60 * 60_000})})
+			return await adopt(m, {name, keepIds: false, sourceTask: {m, t: sourceTask}, held, copyDisk: (d, dst) => run('qemu-img', ['convert', '-O', 'qcow2', d.file, dst], {timeout: 6 * 60 * 60_000})})
 		} catch (error) {
 			endTask(m, sourceTask, error)
 			await save().catch(() => {})

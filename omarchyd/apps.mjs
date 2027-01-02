@@ -18,7 +18,7 @@ import {parseStoreAuth, redactStoreSecrets, storeAuthFromRecord, storeDownloadEr
 
 import {createKeyedLock} from './locks.mjs'
 import {RpcError, handleRpc, sendError} from './rpc.mjs'
-import {installClaims} from './resource/claims.mjs'
+import {appMoveClaims, claimAt, installClaims} from './resource/claims.mjs'
 import {registryManifests} from './registry-manifest.mjs'
 import {SYSTEM_PERMISSIONS} from './system-apps.mjs'
 import {appSessionCookie, deploymentHttps} from './cookies.mjs'
@@ -1080,6 +1080,8 @@ const IMAGE_LOOKUPS_MS = 8_000
 const IMAGE_LOOKUP_CONCURRENCY = 8
 const IMAGE_SIZE_TTL_MS = 60 * 60_000
 const IMAGE_MISS_TTL_MS = 60_000
+const MOVE_SIZE_MS = 30_000
+const UNKNOWN_MOVE_BYTES = 1024 ** 3
 const OCI_ARCH = {x64: 'amd64', arm64: 'arm64'}
 
 function layerBytes(doc) {
@@ -3771,10 +3773,22 @@ export function createApps({dataDir, home = os.homedir(), webPort = 7780, run = 
 		return total
 	}
 
-	function installProposal(plan, imageBytes) {
-		if (imageBytes > 0) return installClaims({imageBytes})
+	function installProposal(plan, imageBytes, at = '') {
+		if (imageBytes > 0) return installClaims({imageBytes, at})
 		if (plan.length && plan.every((src) => src.system)) return {claims: []}
 		return installClaims({imageBytes})
+	}
+
+	const appAt = (machineId, dir = installedDir) => claimAt(machineId, 'apps', dir)
+
+	async function remoteInstallProposal(plan, machineId) {
+		return {operation: 'app.install', machineId, ...installProposal(plan, await installImageBytes(plan), appAt(machineId))}
+	}
+
+	function refuseInstallHost(place) {
+		if (!place) throw new RpcError('NOT_FOUND', 'That computer isn’t joined to this server')
+		if (place.container) throw new RpcError('PRECONDITION_FAILED', 'System containers don’t run the App Store. Install apps on this server, a joined computer, or a virtual machine.')
+		if (!place.online) throw new RpcError('PRECONDITION_FAILED', `${place.name} is offline, so it can’t take an install.`)
 	}
 
 	async function installPlan(id) {
@@ -3821,7 +3835,7 @@ export function createApps({dataDir, home = os.homedir(), webPort = 7780, run = 
 	}
 
 	async function install(input, ctx) {
-		if (!resourceGate || installTargetId(input?.target) !== null) return installNow(input, ctx, null)
+		if (!resourceGate) return installNow(input, ctx, null)
 		const reserved = {job: await resourceGate.hold(await installNow(input, ctx, null)), taken: false}
 		try {
 			return await installNow(input, ctx, reserved)
@@ -3885,8 +3899,15 @@ export function createApps({dataDir, home = os.homedir(), webPort = 7780, run = 
 				const taken = (await remoteApps().catch(() => [])).some((app) => app && app.computerId === target && app.id !== id && lanIdentityWanted(app.lanIdentity) && publishedLanName(app, destHost) === chosen)
 				if (taken) throw new RpcError('PRECONDITION_FAILED', LAN_NAME_USED)
 			}
-			await forwardInstall(target, {apps: payload, grant: [...granted], home})
-			return true
+			if (resourceGate) refuseInstallHost(place)
+			if (resourceGate && !reserved) return remoteInstallProposal(plan, place.id || target)
+			if (reserved) reserved.taken = true
+			try {
+				await forwardInstall(target, {apps: payload, grant: [...granted], home})
+				return true
+			} finally {
+				if (reserved?.job) await resourceGate.finish(reserved.job).catch(() => {})
+			}
 		}
 		const probing = Boolean(resourceGate) && !reserved
 		const held = new Map()
@@ -5052,7 +5073,57 @@ export function createApps({dataDir, home = os.homedir(), webPort = 7780, run = 
 			}
 		}
 	}
+	async function localMoveBytes(appId) {
+		const paths = [appDir(appId)]
+		const {named} = composeFacts(await readFile(join(appDir(appId), 'compose.omarchy.yml'), 'utf8').catch(() => ''))
+		if (named.length) {
+			const listed = await Promise.resolve().then(() => run('podman', ['volume', 'ls', '--format', 'json'], {env: engineEnv, timeout: MOVE_SIZE_MS})).then((out) => JSON.parse(out || '[]')).catch(() => [])
+			const have = new Map((Array.isArray(listed) ? listed : []).map((row) => [String(row?.Name ?? ''), row]))
+			for (const logical of named) {
+				const found = [`${project(appId)}_${logical}`, logical].find((candidate) => have.has(candidate))
+				const path = found ? have.get(found)?.Mountpoint : ''
+				if (typeof path === 'string' && path.startsWith('/')) paths.push(path)
+			}
+		}
+		const du = ['du', '-s', '-B1', '-c', ...paths]
+		const [cmd, ...args] = process.getuid?.() === 0 ? du : ['podman', 'unshare', ...du]
+		let late = false
+		const out = await Promise.resolve().then(() => run(cmd, args, {env: engineEnv, timeout: MOVE_SIZE_MS})).catch((error) => {
+			late = error?.killed === true
+			return ''
+		})
+		if (late) return 0
+		const measured = Number(String(out ?? '').trim().split('\n').pop().split('\t')[0]) || 0
+		if (measured > 0) return measured
+		return within(Promise.all(paths.map(folderBytes)).then((sizes) => sizes.reduce((sum, size) => sum + size, 0)), MOVE_SIZE_MS, 0)
+	}
+	async function remoteMoveBytes(host, appId) {
+		if (typeof callAgent !== 'function') return 0
+		const sources = await Promise.resolve().then(() => callAgent(host.id, 'app-move-sources', {appId, measure: true}, 60_000)).catch(() => null)
+		if (Number.isFinite(sources?.bytes)) return Math.max(0, sources.bytes)
+		const dir = typeof sources?.appDir === 'string' ? sources.appDir : ''
+		if (!dir.startsWith('/')) return 0
+		const {sizes} = storageRows(await askStorage(host, {source: [{id: appId, path: dir}], destPlaces: [], destDevices: []}))
+		return Number(sizes[appId]) || 0
+	}
+	async function moveProposal(appId, found, dest, plan, preview) {
+		const sourceId = found.local ? 'server' : found.host.id
+		const destId = dest.server ? 'server' : dest.id
+		const measured = found.local ? await localMoveBytes(appId) : await remoteMoveBytes(found.host, appId)
+		const folders = plan?.choice === 'copy' ? plan.attachments.map((item) => ({bytes: Number(preview.storage?.rows?.find((row) => row.id === item.id)?.bytes) || 0, at: appAt(destId, item.path)})) : []
+		return {operation: 'app.move', machineId: destId, ...appMoveClaims({appBytes: measured > 0 ? measured : UNKNOWN_MOVE_BYTES, folders, sourceId, destId, sourceAt: appAt(sourceId), destAt: appAt(destId), copyAt: appAt(sourceId, movesDir), relayAt: appAt('server', movesDir)})}
+	}
 	async function move(input, ctx) {
+		if (!resourceGate) return moveNow(input, ctx, false)
+		const {proposal, fromHostId} = await moveNow(input, ctx, true)
+		const job = await resourceGate.hold(proposal)
+		try {
+			return await moveNow({...input, fromHostId}, ctx, false)
+		} finally {
+			if (job) await resourceGate.finish(job).catch(() => {})
+		}
+	}
+	async function moveNow(input, ctx, probing) {
 		const appId = appMoveId(input?.appId)
 		if (!appId) throw new RpcError('BAD_REQUEST', 'Unknown app')
 		destinationAsked(input)
@@ -5070,6 +5141,7 @@ export function createApps({dataDir, home = os.homedir(), webPort = 7780, run = 
 		}
 		if (movingApps.has(appId)) throw new RpcError('CONFLICT', 'That app is already moving')
 		if (found.local && busy.has(appId)) throw new RpcError('CONFLICT', `${found.local.name} is busy`)
+		if (probing) return {proposal: await moveProposal(appId, found, dest, plan, preview), fromHostId: found.local ? 'server' : found.host.id}
 		movingApps.add(appId)
 		if (found.local) busy.set(appId, {state: 'moving'})
 		const label = found.local?.name || found.remote?.name || appId
@@ -5863,7 +5935,7 @@ export function createApps({dataDir, home = os.homedir(), webPort = 7780, run = 
 			},
 			'apps.installReview': {
 				kind: 'query',
-				run: async (input) => {
+				run: async (input, ctx) => {
 					const plan = await installPlan(String(input?.appId ?? '')).catch(() => [])
 					const also = plan.slice(0, -1).map((a) => ({id: a.id, name: a.name, icon: a.icon}))
 					const access = []
@@ -5913,8 +5985,11 @@ export function createApps({dataDir, home = os.homedir(), webPort = 7780, run = 
 					}
 					let resource = null
 					if (resourceGate) {
-						const imageBytes = await installImageBytes(plan)
-						resource = await resourceGate.preview({operation: 'app.install', machineId: 'server', ...installProposal(plan, imageBytes)}).catch((error) => ({verdict: 'reject', reasons: [error.message]}))
+						const target = isOwner(ctx) ? installTargetId(input?.target) : null
+						const proposal = target
+							? await remoteInstallProposal(plan, (await appHost(target).catch(() => null))?.id || target)
+							: {operation: 'app.install', machineId: 'server', ...installProposal(plan, await installImageBytes(plan))}
+						resource = await resourceGate.preview(proposal).catch((error) => ({verdict: 'reject', reasons: [error.message]}))
 					}
 					return {requiredFolders: [], gpuAccess: false, alsoInstalls: also, permissions: access, setup, folders, home, ...(resource ? {resource} : {}), ...(onThisServer ? {folderChecks} : {}), ...(oidcInfo ? {oidc: oidcInfo} : {})}
 				},

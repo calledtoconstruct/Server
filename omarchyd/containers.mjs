@@ -37,7 +37,7 @@ import {
 	writeConfiguration,
 } from './nixos-config.mjs'
 import {RpcError} from './rpc.mjs'
-import {backupClaims, claimAt, containerCreateClaims, moveClaims, moveWorkClaims, resizeClaims, restoreClaims, startClaims} from './resource/claims.mjs'
+import {backupClaims, claimAt, containerCreateClaims, diskClaims, moveClaims, moveWorkClaims, resizeClaims, restoreClaims, startClaims} from './resource/claims.mjs'
 import {internalOf, withInternal} from './resource/internal.mjs'
 import {openScratchWork} from './resource/scratch-files.mjs'
 import {handOff, startGate} from './guest-handoff.mjs'
@@ -1546,17 +1546,38 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 		const to = name(input.as)
 		const hostId = await containerHost(from, input.hostId)
 		await assertNameFree(to, hostId)
+		const {resourceJob, resourceResume} = internalOf(input)
+		const probing = Boolean(resourceGate) && !resourceResume
+		const held = async () => {
+			const row = (await list()).find((c) => c.name === from && (c.hostId || 'server') === hostId)
+			const job = await resourceGate.hold({operation: 'container.clone', machineId: hostId, ...diskClaims({bytes: containerBytes(row) || 1024 ** 3, at: await containerAt(hostId)})})
+			try {
+				return await clone(withInternal({...input, hostId}, {resourceResume: true, resourceJob: job}))
+			} catch (error) {
+				await resourceGate.finish(job).catch(() => {})
+				throw error
+			}
+		}
+		const releasing = (work) => async () => {
+			try {
+				return await work()
+			} finally {
+				if (resourceJob) await resourceGate.finish(resourceJob).catch(() => {})
+			}
+		}
 		const source = hostId === 'server' ? lanMetaFrom(await containerRecord(from, hostId)) : null
 		if (hostId !== 'server') {
 			await remoteAgent(hostId)
 			const remote = await remoteHostStatus({connector, agents: await listedAgents(), hostId})
 			const remoteRow = await containerRecord(from, hostId)
 			if (lanMetaFrom(remoteRow).lanIdentity) await assertLanIdentityCreate(to, remote)
-			background(pending, taskKey(hostId, to), 'cloning', () => remoteDo(hostId, 'lxc-copy', {name: from, as: to}, 30 * 60_000), {from, hostId})
+			if (probing) return held()
+			background(pending, taskKey(hostId, to), 'cloning', releasing(() => remoteDo(hostId, 'lxc-copy', {name: from, as: to}, 30 * 60_000)), {from, hostId})
 			return {name: to}
 		}
 		if (source?.lanIdentity) await assertLanIdentityCreate(to)
-		background(pending, taskKey('server', to), 'cloning', async () => {
+		if (probing) return held()
+		background(pending, taskKey('server', to), 'cloning', releasing(async () => {
 			await incus(['copy', from, to, '--instance-only'], {timeout: 30 * 60_000})
 			try {
 				await adoptLanIdentity(to)
@@ -1565,7 +1586,7 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 				await dropMacvlan(macvlanName(to))
 				throw error
 			}
-		}, {from, hostId: 'server', ...(source?.lanIdentity ? {lanMacvlan: macvlanName(to)} : {})})
+		}), {from, hostId: 'server', ...(source?.lanIdentity ? {lanMacvlan: macvlanName(to)} : {})})
 		return {name: to}
 	}
 

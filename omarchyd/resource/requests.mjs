@@ -8,6 +8,9 @@ export const GATED_PROCEDURES = [
 	'machines.create',
 	'machines.start',
 	'machines.resume',
+	'machines.clone',
+	'machines.importDiskImage',
+	'machines.addDisk',
 	'machines.resizeDisk',
 	'machines.backup',
 	'machines.restoreBackup',
@@ -16,11 +19,13 @@ export const GATED_PROCEDURES = [
 	'machines.exchange',
 	'containers.create',
 	'containers.start',
+	'containers.clone',
 	'containers.setResources',
 	'containers.backup',
 	'containers.restoreBackup',
 	'containers.move',
 	'apps.install',
+	'apps.move',
 	'resource.moveSequence',
 ]
 

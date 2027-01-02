@@ -7474,6 +7474,31 @@ def _place_report(ident, path, home):
     writable = os.path.isdir(resolved) and not os.path.islink(resolved) and os.access(resolved, os.W_OK | os.X_OK)
     return {"id": ident, "exists": True, "directory": True, "refused": False, "resolved": resolved, "freeBytes": free, "writable": writable}
 
+def _app_move_bytes(app_id, dest):
+    paths = [dest]
+    podman = shutil.which("podman")
+    logicals = _logical_volumes(_read_app_text(dest, ("compose.yml", "compose.omarchy.yml")))
+    if logicals and podman:
+        try:
+            listed = json.loads(run(["podman", "volume", "ls", "--format", "json"], timeout=10) or "[]")
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
+            listed = []
+        have = {str(row.get("Name") or ""): row.get("Mountpoint") for row in (listed if isinstance(listed, list) else []) if isinstance(row, dict)}
+        for logical in logicals:
+            found = next((name for name in _volume_names(app_id, logical) if name in have), "")
+            path = have.get(found) if found else None
+            if isinstance(path, str) and os.path.isabs(path):
+                paths.append(path)
+    cmd = ["du", "-sk", *paths]
+    if podman and not (IS_MAC or IS_WINDOWS) and hasattr(os, "getuid") and os.getuid() != 0:
+        cmd = ["podman", "unshare", *cmd]
+    try:
+        return sum(int(line.split()[0]) for line in run(cmd, timeout=30).splitlines() if line.strip()) * 1024
+    except subprocess.TimeoutExpired:
+        return 0
+    except (RuntimeError, ValueError, IndexError, OSError, subprocess.SubprocessError):
+        return sum(_folder_read(path)[0] or 0 for path in paths)
+
 def app_move_sources(args, home=None):
     """The compose file and folder paths of an app on this computer. Passwords stay here."""
     app_id = _app_id((args or {}).get("appId"))
@@ -7498,6 +7523,7 @@ def app_move_sources(args, home=None):
         "home": _library_home(home)[0],
         "compose": _read_app_text(dest, ("compose.omarchy.yml", "compose.yml")),
         "env": env,
+        **({"bytes": _app_move_bytes(app_id, dest)} if (args or {}).get("measure") is True else {}),
     }
 
 def app_storage_check(args, home=None, sysfs=None, by_id=None):

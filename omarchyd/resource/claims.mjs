@@ -2,6 +2,7 @@ import {isAbsolute} from 'node:path'
 
 const GB = 1024 ** 3
 const MB = 1024 ** 2
+const MAX_MOVE_PLACES = 12
 
 export const CLAIM_ROLES = ['vms', 'containers', 'apps']
 
@@ -61,6 +62,28 @@ export function moveClaims({guestBytes, sourceId = 'server', destId = 'server', 
 	}
 }
 
+export function appMoveClaims({appBytes, folders = [], sourceId = 'server', destId = 'server', sourceAt = '', destAt = '', copyAt = '', relayAt = ''}) {
+	const size = Number(appBytes) || 0
+	if (!(size > 0)) return {missing: 'disk'}
+	const step = (machineId, claims, releases = []) => ({operation: 'app.move', machineId, claims, releases})
+	const copied = folders.filter((folder) => Number(folder?.bytes) > 0)
+	const staging = Math.max(0, ...copied.map((folder) => Number(folder.bytes)))
+	const written = new Map([[destAt, size]])
+	for (const folder of copied) {
+		const at = folder.at && (written.has(folder.at) || written.size < MAX_MOVE_PLACES) ? folder.at : destAt
+		written.set(at, (written.get(at) ?? 0) + Number(folder.bytes))
+	}
+	const relayed = sourceId !== 'server' && destId !== 'server'
+	return {
+		steps: [
+			step(sourceId, [disk(size + staging, copyAt || sourceAt)]),
+			...(relayed ? [step('server', [disk(size, relayAt)])] : []),
+			step(destId, [...written].map(([at, amount]) => disk(amount, at))),
+			step(sourceId, [], [disk(size, sourceAt)]),
+		],
+	}
+}
+
 export function backupClaims({usedBytes, running, at = ''}) {
 	const used = Number(usedBytes) || 0
 	if (!(used > 0)) return {missing: 'disk'}
@@ -85,6 +108,11 @@ export function resizeClaims({currentGb, nextGb, at = ''}) {
 
 export function startClaims({memoryMb}) {
 	return {claims: [memory((Number(memoryMb) || 0) * MB)]}
+}
+
+export function diskClaims({bytes, at = ''}) {
+	if (!(Number(bytes) > 0)) return {missing: 'disk'}
+	return {claims: [disk(bytes, at)]}
 }
 
 export function installClaims({imageBytes, at = ''}) {
