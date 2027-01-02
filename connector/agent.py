@@ -8555,6 +8555,11 @@ def _flush_scratch(fd):
 def scratch_hash(args):
     args = args or {}
     name = check_scratch_name(args.get("name"))
+    if args.get("probe") is True:
+        sdir = open_scratch_dir(args.get("folder"))
+        if sdir is not None:
+            sdir.close()
+        return {"flushed": _SCRATCH_DIR_FD}
     with _existing_scratch_dir(args.get("folder"), flush_parent=True) as sdir:
         fd = open_scratch_file(sdir, name)
         flushed = sdir.fd is not None

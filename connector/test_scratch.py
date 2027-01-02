@@ -266,6 +266,14 @@ class ScratchTests(ScratchCase):
             agent.scratch_hash(self.args())
         self.assertEqual(os.listdir(self.folder), [])
 
+    def test_hash_probe_says_whether_it_flushes_and_creates_nothing(self):
+        self.assertEqual(agent.scratch_hash(self.args(probe=True)), {"flushed": agent._SCRATCH_DIR_FD})
+        self.assertEqual(os.listdir(self.folder), [])
+        self.put("guest.qcow2")
+        self.assertEqual(agent.scratch_hash(self.args(probe=True)), {"flushed": agent._SCRATCH_DIR_FD})
+        with self.assertRaises(RuntimeError):
+            agent.scratch_hash(self.args(probe=True, folder=os.path.join(self.base, "gone")))
+
     def test_tightens_a_subfolder_others_can_write(self):
         self.put("guest.qcow2")
         for mode in (0o777, 0o770, 0o702, 0o1777):

@@ -259,7 +259,7 @@ test('an exchange verifies its scratch copies with the connector’s hash', asyn
 	}
 	const env = await moveEnv(t, {resourceGate})
 	await env.machines.procedures['machines.exchange'].run({firstId: 'abcd1234', secondId: 'abcd5678'})
-	assert.equal(env.channel.verbs().filter((verb) => verb === 'scratch-hash').length, 2)
+	assert.equal(env.channel.calls.filter((call) => call.verb === 'scratch-hash' && !call.args.probe).length, 2)
 	assert.deepEqual(chunked(env.channel), [])
 	assertSameBytes(await readFile(env.disk('abcd1234')), env.other)
 })

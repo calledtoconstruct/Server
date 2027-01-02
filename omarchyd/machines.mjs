@@ -464,7 +464,7 @@ export function createMachines({dataDir, catalogUrl = CATALOG_URL, fetchImpl = f
 	async function osImages() {
 		const out = []
 		for (const img of await images()) {
-			const dl = downloads.get(`${img.id}\0local`) || downloads.get(`${img.id}\0scratch`)
+			const dl = downloadOf(img.id)
 			const state = dl ? 'downloading' : (await exists(imagePath(img))) ? 'downloaded' : failedImages.has(img.id) ? 'failed' : 'available'
 			out.push({
 				id: img.id,
@@ -658,10 +658,13 @@ export function createMachines({dataDir, catalogUrl = CATALOG_URL, fetchImpl = f
 		return entry.promise
 	}
 
+	function downloadOf(imageId) {
+		return downloads.get(`${imageId}\0local`) || downloads.get(`${imageId}\0scratch`) || [...downloads].find(([key]) => key.startsWith(`${imageId}\0`))?.[1]
+	}
 	function transferView(id) {
 		const imageId = imageWaiters.get(id)
 		if (!imageId) return null
-		const dl = downloads.get(`${imageId}\0local`) || downloads.get(`${imageId}\0scratch`) || [...downloads].find(([key]) => key.startsWith(`${imageId}\0`))?.[1]
+		const dl = downloadOf(imageId)
 		if (!dl?.fetching) return null
 		if (dl.progress > 0) return {state: 'downloading', progress: dl.progress}
 		return {state: 'downloading'}
@@ -1938,7 +1941,6 @@ function domainXml(m, kvm, uuid = '') {
 					}
 					busy.delete(id)
 					await save().catch(() => {})
-					if (resourceJob) await resourceGate.finish(resourceJob).catch(() => {})
 					if (work && img && !m.state) {
 						const imageName = `${img.id}.${img.kind === 'iso' ? 'iso' : 'qcow2'}`
 						try {
@@ -1946,6 +1948,7 @@ function domainXml(m, kvm, uuid = '') {
 							else await rm(join(work.dir, imageName), {force: true})
 						} catch {}
 					}
+					if (resourceJob) await resourceGate.finish(resourceJob).catch(() => {})
 				}
 				if (input.connector !== false && !m.state && username && connectorKind(osId) !== 'unsupported') waitForGuestConnector(id, username)
 			})()
@@ -7455,6 +7458,8 @@ function domainXml(m, kvm, uuid = '') {
 			}
 			sides = swaps.flat()
 			if (new Set(sides.map((row) => row.path)).size !== sides.length) throw new RpcError('PRECONDITION_FAILED', 'Both machines use the same disk file, so they can’t be exchanged.')
+			const unverifiable = () => new RpcError('PRECONDITION_FAILED', 'The computer holding scratch can’t safely hold an exchange. It needs a connector update, or its system doesn’t support this. Choose another scratch place.')
+			if (work?.kind === 'joined' && !(await work.canFlush?.())) throw unverifiable()
 			holding = true
 			if (work?.kind !== 'joined') await mkdir(heldDir, {recursive: true, mode: 0o700})
 			for (const row of sides) {
@@ -7463,7 +7468,7 @@ function domainXml(m, kvm, uuid = '') {
 				if (row.name) {
 					await work.putFile(row.name, row.path)
 					kept = (await work.flushedSha256?.(row.name)) ?? null
-					if (kept === null) throw new RpcError('PRECONDITION_FAILED', 'The computer holding scratch needs a connector update before it can hold an exchange.')
+					if (kept === null) throw unverifiable()
 				} else {
 					await copyFile(row.path, row.copy)
 					await syncFile(row.copy)

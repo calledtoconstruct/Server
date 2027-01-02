@@ -132,6 +132,7 @@ function joinedScratch() {
 				const slice = data.subarray(offset, offset + (Number(args.length) || 0))
 				return {data: slice.toString('base64'), bytes: slice.length}
 			}
+			if (verb === 'scratch-hash' && args.probe) return {flushed: true}
 			if (verb === 'scratch-hash') return {sha256: createHash('sha256').update(stored.get(args.name)).digest('hex'), flushed: true}
 			if (verb === 'scratch-stat') return {size: stored.get(args.name)?.length ?? 0}
 			if (verb === 'scratch-delete') {

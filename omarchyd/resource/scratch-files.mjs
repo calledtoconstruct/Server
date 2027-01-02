@@ -637,6 +637,19 @@ function joinedScratch({place, connector, guest}) {
 			const file = scratchName(name)
 			return (await remoteHash(file))?.sha256 ?? chunkedSha256(this, file)
 		},
+		async canFlush() {
+			if (!hashes || !connector?.call) return false
+			let row
+			try {
+				row = await connector.call(place.computerId, 'scratch-hash', {folder, guest, name: 'probe', probe: true}, 60_000)
+			} catch (error) {
+				if (/scratch file isn[’']t there/.test(messageOf(error))) return true
+				if (!unknownAction(error)) throw error
+				hashes = false
+				return false
+			}
+			return row?.flushed === true
+		},
 		async flushedSha256(name) {
 			const row = await remoteHash(scratchName(name))
 			return row?.flushed === true ? row.sha256 : null

@@ -131,7 +131,7 @@ test('an exchange without scratch claims both held copies', () => {
 	assert.equal(likeKindClaims({guestBytes: 900, firstBytes: 300, secondBytes: 900, scratch: false, free: {server: 1100}}).refused, true)
 })
 
-async function createEnv(t, {channel = fakeChannel(), on = {}, local = false, run = async () => {}} = {}) {
+async function createEnv(t, {channel = fakeChannel(), on = {}, local = false, kind = 'cloud', hostId = DEST, run = async () => {}, before = async () => {}} = {}) {
 	const root = await tempDir(t)
 	const dataDir = join(root, 'data')
 	const scratch = join(root, 'scratch')
@@ -140,17 +140,18 @@ async function createEnv(t, {channel = fakeChannel(), on = {}, local = false, ru
 	await mkdir(dataDir)
 	await mkdir(scratch)
 	await writeFile(join(root, 'kvm'), '')
-	await writeFile(catalog, JSON.stringify({version: 1, images: [{id: 'testos-amd64', name: 'TestOS', version: '1', arch: 'amd64', kind: 'cloud', url: 'https://example.test/test.qcow2', sha256: sha256(body), sizeMb: 1, adminGroup: 'sudo'}]}))
+	await writeFile(catalog, JSON.stringify({version: 1, images: [{id: 'testos-amd64', name: 'TestOS', version: '1', arch: 'amd64', kind, ...(kind === 'iso' ? {install: 'manual'} : {}), url: `https://example.test/test.${kind === 'iso' ? 'iso' : 'qcow2'}`, sha256: sha256(body), sizeMb: 1, adminGroup: 'sudo'}]}))
 	const g = gate()
 	const connector = vmConnector(channel, {on})
 	const machines = createMachines({
 		dataDir,
 		catalogUrl: `file://${catalog}`,
-		fetchImpl: async () => new Response(body, {status: 200, headers: {'content-length': String(body.length)}}),
+		fetchImpl: async () => (await before(), new Response(body, {status: 200, headers: {'content-length': String(body.length)}})),
 		run: async (cmd, args, opts) => {
 			await run(cmd, args)
 			if (cmd === 'openssl') return execFileSync('openssl', args, {input: opts?.input}).toString()
 			if (cmd === 'qemu-img' && args?.[0] === 'convert') await writeFile(String(args.at(-1)), 'converted')
+			if (cmd === 'qemu-img' && args?.[0] === 'create') await writeFile(String(args.at(-2)), 'created')
 			return ''
 		},
 		kvmDevice: join(root, 'kvm'),
@@ -160,13 +161,14 @@ async function createEnv(t, {channel = fakeChannel(), on = {}, local = false, ru
 		resourceGate: g.gate,
 	})
 	await machines.ready
+	const start = () => machines.procedures['machines.create'].run({name: 'Box', osId: 'testos-amd64', cores: 1, memoryGb: 1, diskSizeGb: kind === 'iso' ? 20 : 10, username: 'chris', password: 'hunter2', connector: false, ...(hostId ? {hostId} : {})})
 	const create = async () => {
-		const {id} = await machines.procedures['machines.create'].run({name: 'Box', osId: 'testos-amd64', cores: 1, memoryGb: 1, diskSizeGb: 10, username: 'chris', password: 'hunter2', connector: false, hostId: DEST})
+		const {id} = await start()
 		await until(() => g.finished)
 		return JSON.parse(await readFile(join(dataDir, 'machines', 'machines.json'), 'utf8')).machines.find((m) => m.id === id)
 	}
 	const left = async () => [...channel.files.keys(), ...await readdir(join(scratch, 'modc-scratch')).catch(() => [])]
-	return {channel, connector, body, create, left, g}
+	return {channel, connector, body, create, start, machines, left, g}
 }
 
 test('a remote create through scratch adopts the staged disk', async (t) => {
@@ -801,4 +803,60 @@ test('every scratch step a manager offers names its kind of guest', async (t) =>
 	const made = await createEnv(t)
 	await made.create()
 	assert.deepEqual(guests(made.g.held[0].scratchProposal.steps), ['vms'])
+})
+
+test('an ISO create clears its scratch image before it finishes its job', async (t) => {
+	for (const local of [true, false]) {
+		const env = await createEnv(t, {local, kind: 'iso', hostId: null})
+		let atFinish
+		const finish = env.g.gate.finish
+		env.g.gate.finish = async () => {
+			atFinish = await env.left()
+			return finish()
+		}
+		assert.equal((await env.create()).errorMessage, undefined)
+		assert.deepEqual(atFinish, [])
+	}
+})
+
+test('osImages reports a download made for one scratch attempt', async (t) => {
+	for (const local of [true, false]) {
+		let open
+		const held = new Promise((resolve) => (open = resolve))
+		const env = await createEnv(t, {local, before: () => held})
+		const image = async () => (await env.machines.procedures['machines.osImages'].run())[0]
+		assert.equal((await image()).state, 'available')
+		await env.start()
+		try {
+			const row = await until(async () => {
+				const now = await image()
+				return now.state === 'downloading' && now
+			}, 2000)
+			assert.equal(row.downloadProgress, 0)
+		} finally {
+			open()
+			await until(() => env.g.finished)
+		}
+	}
+})
+
+test('an exchange finds out before uploading that joined scratch can’t verify copies', async (t) => {
+	const unsupported = fakeChannel()
+	const call = unsupported.call
+	unsupported.call = async (id, verb, args) => (verb === 'scratch-hash' ? {sha256: '0'.repeat(64), flushed: false} : call(id, verb, args))
+	const vague = fakeChannel()
+	const plain = vague.call
+	vague.call = async (id, verb, args) => (verb === 'scratch-hash' ? {ok: true} : plain(id, verb, args))
+	for (const channel of [fakeChannel({old: [HOLD]}), unsupported, vague]) {
+		const env = await exchangeEnv(t, {channel})
+		await assert.rejects(env.exchange(), (error) => {
+			assert.equal(error.code, 'PRECONDITION_FAILED')
+			assert.match(error.message, /connector update/)
+			assert.match(error.message, /system/)
+			return true
+		})
+		assert.equal(channel.verbs().includes('scratch-write'), false)
+		assert.deepEqual(channel.streams, [])
+		assertSameBytes(env.now(), env.before)
+	}
 })
