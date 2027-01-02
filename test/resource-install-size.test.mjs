@@ -7,14 +7,19 @@ import {test} from 'node:test'
 import {setTimeout as wait} from 'node:timers/promises'
 
 import {createApps} from '../omarchyd/apps.mjs'
+import {parseImageRef, registryManifests} from '../omarchyd/registry-manifest.mjs'
 import {RpcError} from '../omarchyd/rpc.mjs'
 import {gitArgv} from './git-nosign.mjs'
 
 const git = (cwd, ...args) => execFileSync('git', gitArgv(['-c', 'user.name=t', '-c', 'user.email=t@t', ...args]), {cwd, stdio: 'pipe'}).toString()
 const digest = (c) => `sha256:${c.repeat(64)}`
-const layers = (...sizes) => JSON.stringify({schemaVersion: 2, mediaType: 'application/vnd.oci.image.manifest.v1+json', layers: sizes.map((size) => ({size}))})
+const OCI = 'application/vnd.oci.image'
+const DOCKER = 'application/vnd.docker.distribution'
+const layers = (...sizes) => JSON.stringify({schemaVersion: 2, mediaType: `${OCI}.manifest.v1+json`, layers: sizes.map((size) => ({size}))})
+const dockerLayers = (...sizes) => JSON.stringify({schemaVersion: 2, mediaType: `${DOCKER}.manifest.v2+json`, layers: sizes.map((size) => ({size}))})
 const entry = (c, os, architecture, variant) => ({digest: digest(c), size: 900, platform: {os, architecture, ...(variant ? {variant} : {})}})
-const index = (...manifests) => JSON.stringify({schemaVersion: 2, mediaType: 'application/vnd.oci.image.index.v1+json', manifests})
+const index = (...manifests) => JSON.stringify({schemaVersion: 2, mediaType: `${OCI}.index.v1+json`, manifests})
+const dockerIndex = (...manifests) => JSON.stringify({schemaVersion: 2, mediaType: `${DOCKER}.manifest.list.v2+json`, manifests})
 const never = () => new Promise(() => {})
 const realNow = Date.now
 
@@ -30,6 +35,20 @@ function onArch(t, arch) {
 	const before = Object.getOwnPropertyDescriptor(process, 'arch')
 	Object.defineProperty(process, 'arch', {...before, value: arch})
 	t.after(() => Object.defineProperty(process, 'arch', before))
+}
+
+function refOf(url) {
+	const {host, pathname} = new URL(url)
+	const [, repo, ref] = /^\/v2\/(.+)\/manifests\/(.+)$/.exec(pathname)
+	const name = host === 'registry-1.docker.io' ? repo.replace(/^library\//, '') : `${host}/${repo}`
+	return ref.startsWith('sha256:') ? `${name}@${ref}` : ref === 'latest' ? name : `${name}:${ref}`
+}
+
+function podmanManifest(body) {
+	const doc = JSON.parse(body)
+	if (doc.mediaType === `${DOCKER}.manifest.v2+json`) return JSON.stringify({schemaVersion: 2, mediaType: doc.mediaType, manifests: null})
+	if (doc.layers) throw new Error(`Error: parsing manifest blob ${JSON.stringify(body)} as a "${doc.mediaType}": Treating single images as manifest lists is not implemented`)
+	return body
 }
 
 async function env(t, specs, {manifests = {}, local = {}} = {}) {
@@ -55,7 +74,7 @@ async function env(t, specs, {manifests = {}, local = {}} = {}) {
 	git(store, 'init', '-q', '-b', 'main')
 	git(store, 'add', '-A')
 	git(store, 'commit', '-qm', 'store')
-	const seen = {lookups: [], timeouts: [], previews: [], held: []}
+	const seen = {lookups: [], timeouts: [], signals: [], previews: [], held: []}
 	const state = {manifests, local}
 	const apps = createApps({
 		dataDir: join(root, 'data'),
@@ -77,14 +96,19 @@ async function env(t, specs, {manifests = {}, local = {}} = {}) {
 				throw new Error('no such image')
 			}
 			if (args[0] === 'manifest' && args[1] === 'inspect') {
-				seen.lookups.push(ref)
-				seen.timeouts.push(opts.timeout)
 				const found = state.manifests[ref]
-				if (typeof found === 'function') return found()
-				if (found) return found
-				throw new Error('manifest unknown')
+				if (!found) throw new Error('manifest unknown')
+				return podmanManifest(typeof found === 'function' ? await found() : found)
 			}
 			return ''
+		},
+		registryFetch: async (url, {signal}) => {
+			const ref = refOf(url)
+			seen.lookups.push(ref)
+			seen.signals.push(signal)
+			const found = state.manifests[ref]
+			if (!found) return new Response('{}', {status: 404})
+			return new Response(typeof found === 'function' ? await found() : found)
 		},
 		resourceGate: {
 			preview: async (proposal) => {
@@ -126,24 +150,102 @@ for (const [arch, want] of [['x64', 3000], ['arm64', 7000]]) {
 	test(`a multi-arch image is sized from its linux manifest on ${arch}`, async (t) => {
 		onArch(t, arch)
 		const manifests = {}
-		for (const [ref, repo] of [['ghcr.io/acme/app:1.2', 'ghcr.io/acme/app'], ['localhost:5000/app', 'localhost:5000/app'], [`app:1@${digest('e')}`, 'app']]) {
-			Object.assign(manifests, {[ref]: INDEX, [`${repo}@${digest('a')}`]: layers(1), [`${repo}@${digest('b')}`]: layers(2), [`${repo}@${digest('c')}`]: layers(1000, 2000), [`${repo}@${digest('d')}`]: layers(7000)})
+		for (const [ref, repo, asked = ref] of [['ghcr.io/acme/app:1.2', 'ghcr.io/acme/app'], ['registry.example.com:5000/app', 'registry.example.com:5000/app'], [`app:1@${digest('e')}`, 'app', `app@${digest('e')}`]]) {
+			Object.assign(manifests, {[asked]: INDEX, [`${repo}@${digest('a')}`]: layers(1), [`${repo}@${digest('b')}`]: layers(2), [`${repo}@${digest('c')}`]: layers(1000, 2000), [`${repo}@${digest('d')}`]: layers(7000)})
 		}
-		const e = await env(t, {one: {images: ['ghcr.io/acme/app:1.2']}, two: {images: ['localhost:5000/app']}, three: {images: [`app:1@${digest('e')}`]}}, {manifests})
+		const e = await env(t, {one: {images: ['ghcr.io/acme/app:1.2']}, two: {images: ['registry.example.com:5000/app']}, three: {images: [`app:1@${digest('e')}`]}}, {manifests})
 		for (const id of ['one', 'two', 'three']) assert.equal(await e.size(id), want, id)
 	})
 }
 
-test('the manifest podman quotes in its refusal is read', async (t) => {
+test('Docker v2 and OCI manifests are both sized', async (t) => {
 	onArch(t, 'x64')
-	const body = JSON.stringify({schemaVersion: 2, layers: [{size: 4000}, {size: 500}], annotations: {note: 'say "hi" \\ there\n'}}, null, '\t')
-	const quoted = JSON.stringify(body).replace('say', '\\x73\\u00e9\\U0001f600say').replace('\\t', '\\x09')
-	const refuse = (stderr) => () => {
-		const text = `time="2027-01-02" level=warning msg="noise"\nError: parsing manifest blob ${quoted} as a "application/vnd.oci.image.manifest.v1+json": Treating single images as manifest lists is not implemented\n`
-		throw stderr ? Object.assign(new Error('podman: refused'), {stderr: text}) : new Error(`podman: ${text.trim().split('\n').join(' ')}`)
+	const e = await env(t, {listed: {images: ['acme/img-one:1']}, flat: {images: ['acme/img-two:1']}, oci: {images: ['acme/img-three:1']}, flatoci: {images: ['acme/img-four:1']}}, {
+		manifests: {
+			'acme/img-one:1': dockerIndex({...entry('c', 'linux', 'amd64'), mediaType: `${DOCKER}.manifest.v2+json`}),
+			[`acme/img-one@${digest('c')}`]: dockerLayers(4000, 500),
+			'acme/img-two:1': dockerLayers(6000),
+			'acme/img-three:1': INDEX,
+			[`acme/img-three@${digest('c')}`]: layers(8000),
+			'acme/img-four:1': layers(9000),
+		},
+	})
+	assert.equal(await e.size('listed'), 4500)
+	assert.equal(await e.size('flat'), 6000)
+	assert.equal(await e.size('oci'), 8000)
+	assert.equal(await e.size('flatoci'), 9000)
+})
+
+test('image references resolve to a registry, repository, and tag or digest', () => {
+	const hub = 'registry-1.docker.io'
+	assert.deepEqual(parseImageRef('alpine'), {host: hub, repo: 'library/alpine', ref: 'latest'})
+	assert.deepEqual(parseImageRef('docker.io/jellyfin/jellyfin:10.9'), {host: hub, repo: 'jellyfin/jellyfin', ref: '10.9'})
+	assert.deepEqual(parseImageRef(`ghcr.io/acme/app:1@${digest('a')}`), {host: 'ghcr.io', repo: 'acme/app', ref: digest('a')})
+	assert.deepEqual(parseImageRef('registry.example.com:5000/team/app'), {host: 'registry.example.com:5000', repo: 'team/app', ref: 'latest'})
+	for (const bad of ['', 'acme/app:${TAG}', 'localhost:5000/app', '127.0.0.1:5000/app', 'https://ghcr.io/acme/app', 'ghcr.io/../app', 'ghcr.io/app?x=1', 'user@ghcr.io/app']) assert.equal(parseImageRef(bad), null, bad)
+})
+
+function registry(answer) {
+	const calls = []
+	const fetchImpl = async (url, opts) => {
+		calls.push({url: new URL(url), ...opts})
+		return answer(new URL(url), opts.headers)
 	}
-	const e = await env(t, {one: {images: ['acme/one:1', 'acme/two:1']}}, {manifests: {'acme/one:1': INDEX, [`acme/one@${digest('c')}`]: refuse(true), 'acme/two:1': refuse(false)}})
-	assert.equal(await e.size('one'), 9000)
+	return {calls, fetchImpl}
+}
+const challenge = (realm) => new Response('', {status: 401, headers: {'www-authenticate': `Bearer realm="${realm}",service="registry.docker.io",scope="repository:library/alpine:pull"`}})
+
+test('the registry client gets one anonymous token and reuses it', async () => {
+	const signal = new AbortController().signal
+	const r = registry((url, headers) => {
+		if (url.host === 'auth.docker.io') return Response.json({token: 'anon'})
+		return headers.authorization === 'Bearer anon' ? new Response(layers(10)) : challenge('https://auth.docker.io/token')
+	})
+	const manifest = registryManifests('alpine:3.14', {fetchImpl: r.fetchImpl, signal})
+	assert.equal((await manifest()).layers[0].size, 10)
+	await manifest(digest('a'))
+	assert.deepEqual(r.calls.map((c) => c.url.host + c.url.pathname), ['registry-1.docker.io/v2/library/alpine/manifests/3.14', 'auth.docker.io/token', 'registry-1.docker.io/v2/library/alpine/manifests/3.14', `registry-1.docker.io/v2/library/alpine/manifests/${digest('a')}`])
+	assert.equal(r.calls[1].url.searchParams.get('service'), 'registry.docker.io')
+	assert.equal(r.calls[1].url.searchParams.get('scope'), 'repository:library/alpine:pull')
+	assert.equal(r.calls[1].headers.authorization, undefined)
+	for (const type of [`${OCI}.index.v1+json`, `${OCI}.manifest.v1+json`, `${DOCKER}.manifest.list.v2+json`, `${DOCKER}.manifest.v2+json`]) assert.ok(r.calls[0].headers.accept.includes(type))
+	assert.ok(r.calls.every((c) => c.signal === signal && c.redirect === 'manual'))
+})
+
+test('the registry client stays on https and keeps its token on one host', async () => {
+	const plain = registry(() => challenge('http://auth.docker.io/token'))
+	await assert.rejects(registryManifests('alpine', plain)(), /https/)
+	assert.equal(plain.calls.length, 1)
+	const down = registry(() => new Response('', {status: 307, headers: {location: 'http://mirror.example.com/x'}}))
+	await assert.rejects(registryManifests('alpine', down)(), /https/)
+	assert.equal(down.calls.length, 1)
+	const basic = registry(() => new Response('', {status: 401, headers: {'www-authenticate': 'Basic realm="x"'}}))
+	await assert.rejects(registryManifests('alpine', basic)(), /sign-in/)
+	const moved = registry((url, headers) => {
+		if (url.pathname === '/token') return Response.json({access_token: 'anon'})
+		if (url.host === 'mirror.example.com') return new Response(layers(20))
+		return headers.authorization ? new Response('', {status: 307, headers: {location: 'https://mirror.example.com/m'}}) : challenge('https://auth.docker.io/token')
+	})
+	assert.equal((await registryManifests('alpine', moved)()).layers[0].size, 20)
+	assert.equal(moved.calls.at(-1).headers.authorization, undefined)
+	const loop = registry(() => new Response('', {status: 302, headers: {location: '/again'}}))
+	await assert.rejects(registryManifests('alpine', loop)(), /too many/)
+})
+
+test('the registry client refuses oversized answers', async () => {
+	const declared = registry(() => new Response('{}', {headers: {'content-length': String(5 * 1024 ** 2)}}))
+	await assert.rejects(registryManifests('alpine', declared)(), /too large/)
+	let sent = 0
+	const endless = registry(() => new Response(new ReadableStream({
+		pull(controller) {
+			sent++
+			controller.enqueue(new Uint8Array(1024 ** 2).fill(32))
+		},
+	})))
+	await assert.rejects(registryManifests('alpine', endless)(), /too large/)
+	assert.ok(sent < 10)
+	const token = registry((url) => (url.host === 'auth.docker.io' ? Response.json({token: 'x'.repeat(70_000)}) : challenge('https://auth.docker.io/token')))
+	await assert.rejects(registryManifests('alpine', token)(), /too large/)
 })
 
 test('an index without this architecture or with a bad digest is unknown', async (t) => {
@@ -184,6 +286,7 @@ test('a lookup that hangs is given up after five seconds', async (t) => {
 	await until(() => pending.done)
 	t.mock.timers.reset()
 	assert.equal(await pending.promise, 1000 + e.folders.one)
+	assert.ok(e.seen.signals.every((signal) => signal.aborted))
 })
 
 test('all lookups together stop after about eight seconds', async (t) => {
@@ -243,9 +346,11 @@ test('lookups in flight are shared and install reuses the review', async (t) => 
 	assert.deepEqual(e.seen.lookups, ['acme/same'])
 })
 
-test('the catalog install size covers unknown images and raises a smaller total', async (t) => {
+test('the larger of the catalog install size and the measured total is used', async (t) => {
 	const e = await env(t, {
 		unknown: {images: ['acme/big', 'acme/none'], installSize: 5000},
+		covered: {images: ['acme/big', 'acme/none'], installSize: 30_000},
+		none: {images: ['acme/none'], installSize: 6000},
 		larger: {images: ['acme/big'], installSize: 20_000},
 		smaller: {images: ['acme/big', 'acme/here'], installSize: 5000},
 		built: {installSize: 7000},
@@ -253,11 +358,13 @@ test('the catalog install size covers unknown images and raises a smaller total'
 		bare: {},
 		pair: {images: ['acme/big'], installSize: 1000, needs: ['unknown']},
 	}, {manifests: {'acme/big': layers(10_000)}, local: {'acme/here': 4000}})
-	assert.equal(await e.size('unknown'), 5000)
+	assert.equal(await e.size('unknown'), 10_000)
+	assert.equal(await e.size('covered'), 30_000)
+	assert.equal(await e.size('none'), 6000)
 	assert.equal(await e.size('larger'), 20_000)
 	assert.equal(await e.size('smaller'), 14_000)
 	assert.equal(await e.size('built'), 7000)
 	assert.equal(await e.size('plain'), e.folders.plain)
 	assert.equal(await e.size('bare'), e.folders.bare)
-	assert.equal(await e.size('pair'), 15_000)
+	assert.equal(await e.size('pair'), 20_000)
 })

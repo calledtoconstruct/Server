@@ -19,6 +19,7 @@ import {parseStoreAuth, redactStoreSecrets, storeAuthFromRecord, storeDownloadEr
 import {createKeyedLock} from './locks.mjs'
 import {RpcError, handleRpc, sendError} from './rpc.mjs'
 import {installClaims} from './resource/claims.mjs'
+import {registryManifests} from './registry-manifest.mjs'
 import {SYSTEM_PERMISSIONS} from './system-apps.mjs'
 import {appSessionCookie, deploymentHttps} from './cookies.mjs'
 import {dualProtocolServer, tlsContext, wantsUpgrade} from './tls.mjs'
@@ -1080,28 +1081,6 @@ const IMAGE_LOOKUP_CONCURRENCY = 8
 const IMAGE_SIZE_TTL_MS = 60 * 60_000
 const IMAGE_MISS_TTL_MS = 60_000
 const OCI_ARCH = {x64: 'amd64', arm64: 'arm64'}
-const GO_ESCAPES = {a: '\x07', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v'}
-
-function parseManifest(text) {
-	try {
-		const doc = JSON.parse(String(text || 'null'))
-		return doc && typeof doc === 'object' ? doc : null
-	} catch {
-		return null
-	}
-}
-
-// Podman refuses a single OCI image in `manifest inspect` but quotes the whole manifest in that error.
-function refusedManifest(error) {
-	const text = String(error?.stderr || error?.message || '')
-	const quoted = /parsing manifest blob "((?:[^"\\]|\\.)*)"/.exec(text)?.[1]
-	if (!quoted) return null
-	return parseManifest(quoted.replace(/\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|.)/g, (_, code) => {
-		if (code.length === 1) return GO_ESCAPES[code] ?? code
-		const point = parseInt(code.slice(1), 16)
-		return point <= 0x10ffff ? String.fromCodePoint(point) : ''
-	}))
-}
 
 function layerBytes(doc) {
 	const layers = Array.isArray(doc?.layers) ? doc.layers : []
@@ -1111,10 +1090,6 @@ function layerBytes(doc) {
 function archDigest(doc, arch) {
 	const fits = doc.manifests.filter((m) => m?.platform?.os === 'linux' && m.platform.architecture === arch && /^sha256:[a-f0-9]{64}$/.test(String(m.digest ?? '')))
 	return (fits.find((m) => !m.platform.variant || m.platform.variant === 'v8') ?? fits[0])?.digest ?? ''
-}
-
-function digestRef(image, digest) {
-	return `${image.replace(/@.*$/, '').replace(/:[^/:]+$/, '')}@${digest}`
 }
 
 function within(promise, ms, late) {
@@ -1656,7 +1631,7 @@ export async function podmanHealth(run, env, home) {
 	}
 }
 
-export function createApps({dataDir, home = os.homedir(), webPort = 7780, run = execP, gatewayHost = '0.0.0.0', allowFileStores = false, firewall = null, defaultStores = DEFAULT_STORES, tlsDir = join(dataDir, 'tls'), secure = tlsContext({dir: tlsDir, lazy: true}), startGraceMs = 120_000, systemApps = null, deviceExists = exists, forwardInstall = null, remoteApps = async () => [], callAgent = null, appHost = async () => null, rememberRemoteApp = async () => {}, forgetRemoteApp = async () => {}, openAppRelay = async () => { throw new RpcError('PRECONDITION_FAILED', 'That computer can’t open this page yet.') }, noteRemoteView = async () => {}, oidc = null, getTailscaleStatus = null, usbReleased = null, healEveryMs = 60_000, tlsOn = null, isOwner = () => true, resourceGate = null}) {
+export function createApps({dataDir, home = os.homedir(), webPort = 7780, run = execP, gatewayHost = '0.0.0.0', allowFileStores = false, firewall = null, defaultStores = DEFAULT_STORES, tlsDir = join(dataDir, 'tls'), secure = tlsContext({dir: tlsDir, lazy: true}), startGraceMs = 120_000, systemApps = null, deviceExists = exists, forwardInstall = null, remoteApps = async () => [], callAgent = null, appHost = async () => null, rememberRemoteApp = async () => {}, forgetRemoteApp = async () => {}, openAppRelay = async () => { throw new RpcError('PRECONDITION_FAILED', 'That computer can’t open this page yet.') }, noteRemoteView = async () => {}, oidc = null, getTailscaleStatus = null, usbReleased = null, healEveryMs = 60_000, tlsOn = null, isOwner = () => true, resourceGate = null, registryFetch = process.env.NODE_TEST_CONTEXT ? async () => { throw new Error('offline in tests') } : fetch}) {
 	const base = join(dataDir, 'apps')
 	const storesDir = join(base, 'stores')
 	const installedDir = join(base, 'installed')
@@ -3711,22 +3686,23 @@ export function createApps({dataDir, home = os.homedir(), webPort = 7780, run = 
 	const imageSizes = new Map()
 
 	async function lookUpImageBytes(image) {
-		const end = Date.now() + IMAGE_LOOKUP_MS
-		const podman = (args) => {
-			const timeout = end - Date.now()
-			if (timeout <= 0) return Promise.reject(new Error('timed out'))
-			return Promise.resolve().then(() => run('podman', args, {timeout}))
-		}
-		const manifest = (ref) => podman(['manifest', 'inspect', ref]).then(parseManifest, refusedManifest)
+		const stop = new AbortController()
 		const measure = async () => {
-			const local = Number(String(await podman(['image', 'inspect', '--format', '{{.Size}}', image]).catch(() => '')).trim())
+			const local = Number(String(await Promise.resolve().then(() => run('podman', ['image', 'inspect', '--format', '{{.Size}}', image], {timeout: IMAGE_LOOKUP_MS})).catch(() => '')).trim())
 			if (local > 0) return local
-			const doc = await manifest(image)
-			if (!Array.isArray(doc?.manifests)) return layerBytes(doc)
+			if (stop.signal.aborted) return 0
+			const manifest = registryManifests(image, {fetchImpl: registryFetch, signal: stop.signal})
+			if (!manifest) return 0
+			const doc = await manifest()
+			if (!Array.isArray(doc.manifests)) return layerBytes(doc)
 			const digest = archDigest(doc, imageArch)
-			return digest ? layerBytes(await manifest(digestRef(image, digest))) : 0
+			return digest ? layerBytes(await manifest(digest)) : 0
 		}
-		return within(measure().catch(() => 0), IMAGE_LOOKUP_MS, 0)
+		try {
+			return await within(measure().catch(() => 0), IMAGE_LOOKUP_MS, 0)
+		} finally {
+			stop.abort()
+		}
 	}
 
 	function imageBytesOf(image) {
@@ -3780,13 +3756,13 @@ export function createApps({dataDir, home = os.homedir(), webPort = 7780, run = 
 			}
 			const found = images.map((image) => sizes.get(image) || 0)
 			const measured = found.reduce((sum, size) => sum + size, 0)
-			const unknown = images.length ? found.filter((size) => !(size > 0)).length : 1
 			const listed = installSizeOf(src.installSize) ?? 0
-			if (listed > 0 && (unknown || listed > measured)) {
-				total += listed
+			if (listed > 0) {
+				total += Math.max(listed, measured)
 				continue
 			}
 			total += measured
+			const unknown = images.length ? found.filter((size) => !(size > 0)).length : 1
 			if (!unknown) continue
 			const fallback = await folderBytes(src.folder)
 			if (fallback > 0) total += fallback * unknown
