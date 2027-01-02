@@ -51,3 +51,33 @@ test('a release candidate is newer than the one before it, and the release is ne
 	assert.equal(newer('1.0.0-RC4', '1.0.0'), false)
 	assert.equal(newer('1.0.0-RC1', '0.9.178'), true)
 })
+
+test('the changelog is only loaded on demand', async () => {
+	const {build} = await import('esbuild')
+	const {metafile} = await build({
+		entryPoints: [new URL('../web/src/WhatsNew.tsx', import.meta.url).pathname],
+		bundle: true,
+		splitting: true,
+		format: 'esm',
+		outdir: 'out',
+		write: false,
+		metafile: true,
+		jsx: 'automatic',
+		packages: 'external',
+		logLevel: 'silent',
+		loader: {'.css': 'empty', '.svg': 'empty', '.png': 'empty'},
+	})
+	const imports = Object.values(metafile.inputs).flatMap((i) => i.imports).filter((i) => i.path.endsWith('web/src/changelog.ts'))
+	assert.ok(imports.length > 0)
+	assert.deepEqual([...new Set(imports.map((i) => i.kind))], ['dynamic-import'])
+})
+
+test('no other web source imports the changelog statically', async () => {
+	const {readdir, readFile} = await import('node:fs/promises')
+	const src = new URL('../web/src/', import.meta.url)
+	const files = (await readdir(src, {recursive: true})).filter((f) => /\.tsx?$/.test(f))
+	for (const file of files) {
+		const text = await readFile(new URL(file, src), 'utf8')
+		assert.equal(/^(?:import|export)\s+(?!type\s)(?:[\w$*\s{},]+from\s+)?['"][^'"]*\/changelog(\.ts)?['"]/m.test(text), false, file)
+	}
+})

@@ -1,8 +1,14 @@
 import {useEffect, useState} from 'react'
 
-import {CHANGELOG, type Release, unseen} from './changelog'
+import type {Release} from './changelog'
 import {Icon} from './icons'
-import {Sheet, SheetHeader} from './ui'
+import {Sheet, SheetHeader, useToast} from './ui'
+
+const loadChangelog = async () => {
+	const changelog = await import('./changelog').catch(() => null)
+	if (!changelog) throw new Error('Couldn’t load the release notes')
+	return changelog
+}
 
 const SEEN_KEY = 'touch.seenVersion'
 const readSeen = () => {
@@ -18,7 +24,7 @@ const markSeen = (v: string) => {
 	} catch {}
 }
 
-export function WhatsNewSheet({releases, version, onClose}: {releases: Release[]; version: string; onClose: () => void}) {
+function WhatsNewSheet({releases, version, onClose}: {releases: Release[]; version: string; onClose: () => void}) {
 	return (
 		<Sheet open onClose={onClose} label="What’s new">
 			<SheetHeader
@@ -75,13 +81,23 @@ export function WhatsNewOnUpdate({version, onDone}: {version: string; onDone?: (
 	useEffect(() => {
 		const seen = readSeen()
 		if (seen === version) return onDone?.()
-		const list = unseen(version, seen)
-		if (list.length) {
-			const t = window.setTimeout(() => setReleases(list), 900)
-			return () => window.clearTimeout(t)
+		let live = true
+		let t = 0
+		const pause = new Promise<void>((resolve) => (t = window.setTimeout(resolve, 900)))
+		loadChangelog().then(
+			({unseen}) => {
+				if (!live) return
+				const list = unseen(version, seen)
+				if (list.length) return void pause.then(() => live && setReleases(list))
+				markSeen(version)
+				onDone?.()
+			},
+			() => live && onDone?.(),
+		)
+		return () => {
+			live = false
+			window.clearTimeout(t)
 		}
-		markSeen(version)
-		onDone?.()
 		// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, [version])
 	if (!releases) return null
@@ -98,4 +114,23 @@ export function WhatsNewOnUpdate({version, onDone}: {version: string; onDone?: (
 	)
 }
 
-export const allReleases = (version: string) => CHANGELOG.filter((r) => unseen(version, '0.0.0').includes(r)).slice(0, 12)
+export function WhatsNewHistory({version, onClose}: {version: string; onClose: () => void}) {
+	const toast = useToast()
+	const [releases, setReleases] = useState<Release[] | null>(null)
+	useEffect(() => {
+		let live = true
+		loadChangelog().then(
+			({unseen}) => live && setReleases(unseen(version, '0.0.0').slice(0, 12)),
+			(e: Error) => {
+				if (!live) return
+				toast(e.message, true)
+				onClose()
+			},
+		)
+		return () => {
+			live = false
+		}
+		// eslint-disable-next-line react-hooks/exhaustive-deps
+	}, [version])
+	return releases && <WhatsNewSheet releases={releases} version={version} onClose={onClose} />
+}

@@ -18,6 +18,7 @@ import {viewerBackpressure} from '../omarchyd/backpressure.mjs'
 import {createBackendClient, BackendError} from './backend.mjs'
 import {hashId, newSessionId} from './store.mjs'
 import {createRemoteGate} from './remote-gate.mjs'
+import {precompressedAssets} from './precompressed-assets.mjs'
 import {createQuickTransfer, cleanUploadName, transferPlace, PORTAL_JS, portalHtml} from './quick-transfer.mjs'
 import {allowUploadBody} from '../omarchyd/upload-body.mjs'
 
@@ -3895,7 +3896,10 @@ export function createApp({store, staticDir, connectorDir = staticDir ? join(sta
 	})
 
 	if (staticDir && existsSync(staticDir)) {
-		app.use('/assets', express.static(join(staticDir, 'assets'), {immutable: true, maxAge: '1y'}))
+		const assetsDir = join(staticDir, 'assets')
+		const assetCache = {immutable: true, maxAge: '1y'}
+		app.use('/assets', precompressedAssets(assetsDir, assetCache))
+		app.use('/assets', express.static(assetsDir, assetCache))
 		app.use('/assets', (_req, res) => res.status(404).end())
 		app.use(express.static(staticDir, {index: false, maxAge: 0}))
 		app.get('*', (req, res) => {
