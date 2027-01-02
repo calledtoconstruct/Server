@@ -447,10 +447,10 @@ export function createTerminalSessions({exec = execFile, tmux = null, onSharedCl
 		if (s.child.exitCode === null) s.child.kill('SIGTERM')
 	}
 
-	function start(key, {cols, rows, shell}) {
+	function start(key, {cols, rows, shell, survives = false}) {
 		const child = openShell({cols, rows, ...shell})
 		child.stdin.on('error', () => {})
-		const s = {child, cols, rows, history: createReplayHistory(), sockets: new Set(), used: Date.now(), pty: null}
+		const s = {child, cols, rows, history: createReplayHistory(), sockets: new Set(), used: Date.now(), pty: null, survives}
 		const userId = key.split(':')[0]
 		const osc = createOsc52ClipScanner()
 		const out = (d) => {
@@ -500,6 +500,7 @@ export function createTerminalSessions({exec = execFile, tmux = null, onSharedCl
 			s = null
 		}
 		let resumed = !!s
+		let survives = false
 		if (!s) {
 			if (tmux && !shell.command && own) {
 				if (fresh) await tmux.kill(tmuxName)
@@ -507,12 +508,13 @@ export function createTerminalSessions({exec = execFile, tmux = null, onSharedCl
 				const command = await tmux.attachCommand(tmuxName, cols, rows).catch(() => null)
 				if (command) {
 					shell = {...shell, command}
+					survives = true
 					resumed = kept
 				}
 			}
 			s = sessions.get(key)
 			if (s && s.child.exitCode === null) resumed = true
-			else s = start(key, {cols, rows, shell})
+			else s = start(key, {cols, rows, shell, survives})
 		}
 		const session = s
 		session.used = Date.now()
@@ -599,7 +601,13 @@ export function createTerminalSessions({exec = execFile, tmux = null, onSharedCl
 		},
 		list: () => [...sessions].map(([key, s]) => ({key, cols: s.cols, rows: s.rows, attached: s.sockets.size, used: s.used})),
 		close() {
-			for (const [key, s] of sessions) end(key, s)
+			for (const [key, s] of sessions) {
+				if (s.survives) {
+					for (const ws of s.sockets) if (ws.readyState === ws.OPEN) ws.close(1012, 'Server restarting')
+					s.sockets.clear()
+				}
+				end(key, s)
+			}
 		},
 	}
 }
