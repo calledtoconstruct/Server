@@ -8547,8 +8547,19 @@ def scratch_hash(args):
     name = check_scratch_name(args.get("name"))
     with _existing_scratch_dir(args.get("folder")) as sdir:
         fd = open_scratch_file(sdir, name)
+        if sdir.fd is not None:
+            try:
+                os.fsync(sdir.fd)
+            except OSError:
+                pass
     digest = hashlib.sha256()
     with os.fdopen(fd, "rb") as fh:
+        if not IS_WINDOWS:
+            try:
+                os.fsync(fd)
+            except OSError as e:
+                if e.errno not in (errno.EINVAL, errno.ENOTSUP):
+                    raise
         while True:
             raw = fh.read(1024 * 1024)
             if not raw:
@@ -8738,6 +8749,92 @@ def open_scratch_channel(conn, ch, spec, allowed):
     if mode == "write":
         return ScratchWrite(conn, ch, spec, spec.get("size"))
     raise RuntimeError("Say whether to read or write the scratch file")
+
+
+GUEST_CHANNEL_ID = re.compile(r"[a-f0-9]{8}")
+GUEST_CHANNEL_FILE = re.compile(r"(?:[A-Za-z0-9_-][A-Za-z0-9._-]{0,57}\.qcow2|seed\.iso)")
+_GUEST_UNSAFE = "That machine’s disk can’t be read from here"
+_GUEST_BUSY = "That machine’s disk is in use"
+# QEMU holds a lock on byte 101 of an image it writes to.
+_QEMU_WRITE_LOCK = 101
+
+
+def _guest_disk_written(fd):
+    if fcntl is None or not sys.platform.startswith("linux"):
+        return False
+    query = struct.pack("hhqqi", fcntl.F_WRLCK, os.SEEK_SET, _QEMU_WRITE_LOCK, 1, 0) + bytes(32)
+    try:
+        found = fcntl.fcntl(fd, fcntl.F_GETLK, query)
+    except OSError:
+        return False
+    return struct.unpack("h", found[:2])[0] != fcntl.F_UNLCK
+
+
+def _plain_guest_disk(fd):
+    head = os.pread(fd, 104, 0)
+    if len(head) < 72 or head[:4] != b"QFI\xfb":
+        return False
+    version, backing_offset, backing_size = struct.unpack(">IQI", head[4:20])
+    if version not in (2, 3) or (version == 3 and len(head) < 104) or backing_offset or backing_size:
+        return False
+    if struct.unpack(">I", head[32:36])[0] or struct.unpack(">I", head[60:64])[0]:
+        return False
+    return version == 2 or not struct.unpack(">Q", head[72:80])[0] & ~0b11000
+
+
+def _guest_stamp(st):
+    return (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+class GuestRead(FileRead):
+    def __init__(self, conn, ch, fd, st, spec, disk):
+        self.stamp, self.disk = _guest_stamp(st), disk
+        FileRead.__init__(self, conn, ch, None, fd=fd, size=st.st_size, mtime=int(st.st_mtime * 1000), chunk=spec.get("chunk"), window=spec.get("window"))
+
+    def ended(self, reason="", code=1000):
+        if code == 1000 and not self.closed:
+            try:
+                same = _guest_stamp(os.fstat(self.fd)) == self.stamp and not (self.disk and _guest_disk_written(self.fd))
+            except OSError:
+                same = False
+            if not same:
+                reason, code = "That machine’s disk changed while it was being read", 1011
+        FileRead.ended(self, reason, code)
+
+
+def open_guest_channel(conn, ch, spec):
+    if spec.get("mode") != "read":
+        raise RuntimeError("A machine’s disks can only be read this way")
+    guest_id, name = spec.get("guestId"), spec.get("name")
+    if not isinstance(guest_id, str) or GUEST_CHANNEL_ID.fullmatch(guest_id) is None:
+        raise RuntimeError("That virtual machine isn’t valid")
+    if not isinstance(name, str) or GUEST_CHANNEL_FILE.fullmatch(name) is None or not _SCRATCH_DIR_FD:
+        raise RuntimeError(_GUEST_UNSAFE)
+    folder = os.path.join(os.path.realpath(DATA_DIR), "vms", guest_id)
+    try:
+        dir_fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | _SCRATCH_NOFOLLOW)
+    except OSError as e:
+        raise RuntimeError(_GUEST_UNSAFE) from e
+    try:
+        fd = os.open(name, os.O_RDONLY | _SCRATCH_OPEN, dir_fd=dir_fd)
+    except OSError as e:
+        raise RuntimeError(_GUEST_UNSAFE) from e
+    finally:
+        os.close(dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise RuntimeError(_GUEST_UNSAFE)
+        os.set_blocking(fd, True)
+        disk = name != "seed.iso"
+        if disk and _guest_disk_written(fd):
+            raise RuntimeError(_GUEST_BUSY)
+        if disk and not _plain_guest_disk(fd):
+            raise RuntimeError("That machine’s disk isn’t a plain qcow2 image")
+        return GuestRead(conn, ch, fd, st, spec, disk)
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 _facts_lock = threading.Lock()
@@ -9629,6 +9726,7 @@ VM_ACTIONS = {
     "vm-backup-retag": "backup-retag",
     "vm-migrate-probe": "migrate-probe",
     "vm-guest-copy": "guest-copy",
+    "vm-guest-files": "guest-files",
     "vm-monitor": "monitor",
     "vm-usb-list": "usb-list",
     "vm-attach-device": "attach-device",
@@ -9680,13 +9778,14 @@ _VM_POSITIONALS = {
     "backup-retag": ("backupId", "sourceId"),
     "migrate-probe": (),
     "guest-copy": (),
+    "guest-files": ("guestId",),
     "monitor": ("guestId",),
     "usb-list": (),
     "attach-device": ("guestId",),
     "detach-device": ("guestId",),
     "dumpxml": ("guestId",),
 }
-_VM_JSON = frozenset(("seed", "define", "ga-exec", "write-nixos-config", "snap-create", "snap-apply", "snap-delete", "backup", "backup-import", "backup-chunk", "backup-put", "guest-copy", "monitor", "attach-device", "detach-device"))
+_VM_JSON = frozenset(("seed", "define", "ga-exec", "write-nixos-config", "snap-create", "snap-apply", "snap-delete", "backup", "backup-import", "backup-chunk", "backup-put", "guest-copy", "guest-files", "monitor", "attach-device", "detach-device"))
 _PROGRESS = re.compile(r"^PROGRESS (\d+)$")
 
 def _process_abilities():
@@ -9744,7 +9843,7 @@ def _read_progress(stream, kept, progress):
 
 def _vm_spawn(argv, stdin=None, progress=None):
     verb = argv[2] if len(argv) > 2 else ""
-    timeout = 6 * 60 * 60 if verb in ("fetch", "disk-create", "disk-add", "disk-resize", "backup", "guest-copy", "backup-import", "snap-create", "snap-apply", "snap-delete") else 2 * 60
+    timeout = 6 * 60 * 60 if verb in ("fetch", "disk-create", "disk-add", "disk-resize", "backup", "guest-copy", "guest-files", "backup-import", "snap-create", "snap-apply", "snap-delete") else 2 * 60
     if isinstance(stdin, bytes):
         stdin = stdin.decode("utf-8")
     if progress is None:
@@ -11246,7 +11345,9 @@ class Connection:
                     return self.send({"op": "closed", "ch": ch, "code": 1011, "reason": "This computer doesn’t allow " + label})
                 try:
                     mode = msg.get("mode")
-                    if mode == "read":
+                    if store == "guest":
+                        self.channels[ch] = open_guest_channel(self, ch, msg)
+                    elif mode == "read":
                         self.channels[ch] = BackupRead(self, ch, msg)
                     elif mode == "write":
                         self.channels[ch] = BackupWrite(self, ch, msg, msg.get("size"))

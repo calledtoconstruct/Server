@@ -15,7 +15,7 @@ import WebSocket from 'ws'
 import {createConnector} from '../omarchyd/connector.mjs'
 import * as scratch from '../omarchyd/resource/scratch-files.mjs'
 import {RpcError} from '../omarchyd/rpc.mjs'
-import {channelKey, fakeChannel, sha256} from './scratch-channel-fixture.mjs'
+import {assertSameBytes, channelKey, fakeChannel, sha256} from './scratch-channel-fixture.mjs'
 
 const {copyAcross, openScratchWork, SCRATCH_CHUNK} = scratch
 const place = {kind: 'joined', computerId: 'box1', path: '/mnt/scratch'}
@@ -83,9 +83,9 @@ test('putFile and getFile use the streaming channel', async (t) => {
 		const channel = fakeChannel()
 		const work = await open(channel, guest)
 		await work.putFile('a.img', join(dir, 'local'))
-		assert.deepEqual(channel.files.get(channel.scratchKey('box1', 'a.img')), body)
+		assertSameBytes(channel.files.get(channel.scratchKey('box1', 'a.img')), body)
 		await work.getFile('a.img', join(dir, 'copy'))
-		assert.deepEqual(await readFile(join(dir, 'copy')), body)
+		assertSameBytes(await readFile(join(dir, 'copy')), body)
 		assert.deepEqual(channel.streams.map((s) => [s.mode, s.id, s.spec]), [['push', 'box1', spec('a.img', guest)], ['pull', 'box1', spec('a.img', guest)]])
 		assert.deepEqual(channel.verbs().filter((verb) => verb !== 'scratch-stat'), [])
 	}
@@ -114,7 +114,7 @@ test('putFile and getFile fall back to chunks on an older connector', async (t) 
 		await work.getFile('a', join(dir, 'copy'))
 		assert.ok(tried > 0, reason)
 		assert.deepEqual(writes(channel), [SCRATCH_CHUNK, 5])
-		assert.deepEqual(await readFile(join(dir, 'copy')), body)
+		assertSameBytes(await readFile(join(dir, 'copy')), body)
 	}
 	assert.deepEqual((await readdir(dir)).sort(), ['copy', 'local'])
 })
@@ -187,7 +187,7 @@ test('writeStream uses the channel when the size is known', async () => {
 		const channel = fakeChannel()
 		const work = await open(channel)
 		assert.equal(await work.writeStream('a', Readable.from(pieces(body, size)), {size: body.length}), body.length)
-		assert.deepEqual(channel.files.get(channel.scratchKey('box1', 'a')), body)
+		assertSameBytes(channel.files.get(channel.scratchKey('box1', 'a')), body)
 		assert.deepEqual(channel.streams, [{mode: 'push', id: 'box1', spec: spec('a'), size: body.length}])
 		assert.deepEqual(channel.calls, [])
 	}
@@ -198,14 +198,14 @@ test('writeStream gathers full chunks when the size is unknown or the channel is
 	const channel = fakeChannel()
 	assert.equal(await (await open(channel)).writeStream('a', Readable.from(pieces(body, 4096))), body.length)
 	assert.deepEqual(writes(channel), [SCRATCH_CHUNK, SCRATCH_CHUNK, 100])
-	assert.deepEqual(channel.files.get(channel.scratchKey('box1', 'a')), body)
+	assertSameBytes(channel.files.get(channel.scratchKey('box1', 'a')), body)
 	assert.deepEqual(channel.streams, [])
 
 	const old = fakeChannel({old: ['box1']})
 	assert.equal(await (await open(old)).writeStream('a', Readable.from([body]), {size: body.length}), body.length)
 	assert.equal(old.streams.length, 1)
 	assert.deepEqual(writes(old), [SCRATCH_CHUNK, SCRATCH_CHUNK, 100])
-	assert.deepEqual(old.files.get(old.scratchKey('box1', 'a')), body)
+	assertSameBytes(old.files.get(old.scratchKey('box1', 'a')), body)
 
 	const bare = fakeChannel()
 	await (await open({call: bare.call})).writeStream('a', Readable.from(pieces(body, 777)), {size: body.length})
@@ -278,7 +278,7 @@ test('relayStream carries bytes between two computers over the channel', async (
 	channel.files.set(fromKey, body)
 	const seen = []
 	assert.equal(await scratch.relayStream({connector: channel, from, to, size: body.length, onBytes: async (n) => seen.push(n)}), true)
-	assert.deepEqual(channel.files.get(toKey), body)
+	assertSameBytes(channel.files.get(toKey), body)
 	assert.equal(seen.at(-1), body.length)
 	assert.deepEqual(channel.calls, [])
 
@@ -288,7 +288,7 @@ test('relayStream carries bytes between two computers over the channel', async (
 	}}
 	channel.files.delete(toKey)
 	assert.equal(await scratch.relayStream({connector: uneven, from, to, size: body.length}), true)
-	assert.deepEqual(channel.files.get(toKey), body)
+	assertSameBytes(channel.files.get(toKey), body)
 	assert.deepEqual((await open(channel)).streamEndpoint('x'), {id: 'box1', spec: spec('x')})
 })
 
@@ -350,12 +350,12 @@ test('pullStreamToFile lands a channel file locally or declines', async (t) => {
 	channel.files.set(fromKey, body)
 	const path = join(dir, 'disk')
 	assert.equal(await scratch.pullStreamToFile({connector: channel, from, path, size: body.length}), true)
-	assert.deepEqual(await readFile(path), body)
+	assertSameBytes(await readFile(path), body)
 	assert.equal(await scratch.pullStreamToFile({connector: fakeChannel({old: ['src']}), from, path, size: body.length}), false)
 	assert.equal(await scratch.pullStreamToFile({connector: {}, from, path, size: body.length}), false)
 	await assert.rejects(scratch.pullStreamToFile({connector: channel, from, path, size: body.length + 1}), {code: 'BAD_GATEWAY'})
 	assert.deepEqual(await readdir(dir), ['disk'])
-	assert.deepEqual(await readFile(path), body)
+	assertSameBytes(await readFile(path), body)
 })
 
 test('joined scratch is refused when manage or the guest ability is switched off', async () => {
@@ -506,14 +506,14 @@ test('scratch copies cross the real connector channel', {timeout: 20000}, async 
 	await work.putFile('one', join(dir, 'local'))
 	assert.equal(await work.sha256('one'), sha256(body))
 	await work.getFile('one', join(dir, 'copy'))
-	assert.deepEqual(await readFile(join(dir, 'copy')), body)
+	assertSameBytes(await readFile(join(dir, 'copy')), body)
 	assert.equal(await work.writeStream('two', Readable.from(pieces(body, 50000)), {size: body.length}), body.length)
 	const backup = {id: a.id, spec: {store: 'vm', backupId: 'move-1', name: 'disk0.qcow2'}}
 	assert.equal(await scratch.relayStream({connector, from: backup, to: work.streamEndpoint('three'), size: body.length}), true)
 	assert.equal(await scratch.relayStream({connector, from: work.streamEndpoint('three'), to: {id: a.id, spec: {...backup.spec, name: 'disk1.qcow2'}}, size: body.length}), true)
-	assert.deepEqual(await readFile(join(data, 'vms', 'backups', 'move-1', 'disk1.qcow2')), body)
+	assertSameBytes(await readFile(join(data, 'vms', 'backups', 'move-1', 'disk1.qcow2')), body)
 	await assert.rejects(work.writeStream('two', Readable.from([body]), {size: body.length - 1}), {code: 'BAD_GATEWAY'})
-	assert.deepEqual(await readFile(join(folder, 'modc-scratch', 'two')), body)
+	assertSameBytes(await readFile(join(folder, 'modc-scratch', 'two')), body)
 	assert.deepEqual(verbs, ['scratch-hash', 'scratch-stat'])
 	await until(async () => (await readdir(join(folder, 'modc-scratch'))).sort().join() === 'one,three,two')
 })
@@ -531,4 +531,37 @@ test('writeStream reports a source that fails while the channel is opening', asy
 	const seen = []
 	await (await open(channel)).writeStream('b', Readable.from([Buffer.from('ab'), Buffer.from('c')]), {size: 3, onChunk: (chunk) => seen.push(String(chunk))})
 	assert.deepEqual(seen, ['ab', 'c'])
+})
+
+test('the connector reads a guest’s disks over the channel and never writes them', {timeout: 15000}, async (t) => {
+	const dir = await tempDir(t)
+	const guest = join(dir, 'agent', 'omarchy-connector', 'vms', 'abcd1234')
+	await mkdir(guest, {recursive: true})
+	const head = Buffer.alloc(512)
+	head.write('QFI\xfb', 0, 'latin1')
+	head.writeUInt32BE(3, 4)
+	head.writeUInt32BE(104, 100)
+	const body = Buffer.concat([head, randomBytes(SCRATCH_CHUNK + 5)])
+	await writeFile(join(guest, 'disk.qcow2'), body)
+	const a = await liveAgent(t, {vms: true})
+	const target = {store: 'guest', guestId: 'abcd1234', name: 'disk.qcow2'}
+	await assert.rejects(a.c.backup.push(a.id, target, 1, async () => Buffer.from('x')), {code: 'BAD_REQUEST'})
+	for (const bad of [{guestId: 'backups'}, {guestId: '../abcd1234'}, {name: 'domain.xml'}, {name: '../x.qcow2'}, {name: '.qcow2'}, {name: undefined}]) {
+		await assert.rejects(a.c.backup.pull(a.id, {...target, ...bad}, async () => {}), {code: 'BAD_REQUEST'}, JSON.stringify(bad))
+	}
+	const bridge = spawn('python3', ['-B', fileURLToPath(new URL('./connector-scratch-bridge.py', import.meta.url))], {env: {...process.env, XDG_DATA_HOME: join(dir, 'agent'), XDG_CONFIG_HOME: join(dir, 'agent')}, stdio: ['pipe', 'pipe', 'inherit']})
+	t.after(() => bridge.kill())
+	a.ws.on('message', (msg, binary) => binary || bridge.stdin.write(`${JSON.stringify({text: String(msg)})}\n`))
+	createInterface({input: bridge.stdout}).on('line', (line) => {
+		const row = JSON.parse(line)
+		a.ws.send(row.binary ? Buffer.from(row.binary, 'base64') : row.text)
+	})
+	const connector = {pullBackup: a.c.backup.pull}
+	assert.equal(await scratch.canPull({connector, from: {id: a.id, spec: target}}), true)
+	assert.equal(await scratch.canPull({connector, from: {id: a.id, spec: {...target, name: 'gone.qcow2'}}}), false)
+	assert.equal(await scratch.pullStreamToFile({connector, from: {id: a.id, spec: target}, path: join(dir, 'copy'), size: body.length}), true)
+	assertSameBytes(await readFile(join(dir, 'copy')), body)
+	await assert.rejects(scratch.pullStreamToFile({connector, from: {id: a.id, spec: {...target, name: 'gone.qcow2'}}, path: join(dir, 'none'), size: 10}))
+	await a.c.procedures['swarm.setAbilities'].run({id: a.id, vms: false})
+	await assert.rejects(a.c.backup.pull(a.id, target, async () => {}), {code: 'FORBIDDEN'})
 })

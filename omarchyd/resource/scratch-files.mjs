@@ -3,6 +3,7 @@ import {createHash, randomBytes} from 'node:crypto'
 import {createReadStream} from 'node:fs'
 import {lstat, mkdir, open, readdir, readFile, realpath, rename, rm, statfs} from 'node:fs/promises'
 import {basename, dirname, join} from 'node:path'
+import {Readable} from 'node:stream'
 import {pipeline} from 'node:stream/promises'
 import {promisify} from 'node:util'
 
@@ -197,7 +198,7 @@ async function writeAll(fh, buf, offset) {
 	}
 }
 
-async function replaceFile(path, fill) {
+async function replaceFile(path, fill, mode) {
 	const link = await lstat(path).catch(() => null)
 	const dest = link?.isSymbolicLink() ? await realpath(path) : path
 	const part = join(dirname(dest), `.modc-${randomBytes(8).toString('hex')}.part`)
@@ -206,6 +207,10 @@ async function replaceFile(path, fill) {
 		let kept
 		try {
 			kept = await fill(out)
+			if (mode !== undefined && kept !== false) {
+				await out.chmod(mode)
+				await out.sync()
+			}
 		} finally {
 			await out.close()
 		}
@@ -221,7 +226,7 @@ async function replaceFile(path, fill) {
 	}
 }
 
-export async function pullStreamToFile({connector, from, path, size, onBytes}) {
+export async function pullStreamToFile({connector, from, path, size, onBytes, mode}) {
 	if (typeof connector?.pullBackup !== 'function' || !streamable(size)) return false
 	return replaceFile(path, async (out) => {
 		let offset = 0
@@ -245,7 +250,84 @@ export async function pullStreamToFile({connector, from, path, size, onBytes}) {
 		}
 		if (offset !== size) throw stoppedEarly()
 		return true
-	})
+	}, mode)
+}
+
+export async function canPull({connector, from}) {
+	if (typeof connector?.pullBackup !== 'function') return false
+	let readable = false
+	try {
+		await connector.pullBackup(from.id, from.spec, async () => {
+			readable = true
+			throw new RpcError('BAD_GATEWAY', 'The relay stopped.')
+		})
+		return true
+	} catch {
+		return readable
+	}
+}
+
+function pulledChunks(connector, from, size) {
+	const queue = []
+	let wake = () => {}
+	let ended = false
+	let stopped = false
+	let failure = null
+	const source = (async () => {
+		let pulled = 0
+		try {
+			await connector.pullBackup(from.id, from.spec, async (buf) => {
+				if (stopped) throw new RpcError('BAD_GATEWAY', 'The relay stopped.')
+				pulled += buf.length
+				if (pulled > size) throw sizeChanged()
+				await new Promise((taken) => {
+					queue.push({buf: Buffer.from(buf), taken})
+					wake()
+				})
+			})
+			if (pulled !== size) throw stoppedEarly()
+		} catch (error) {
+			failure = error
+		} finally {
+			ended = true
+			wake()
+		}
+	})()
+	async function* chunks() {
+		for (;;) {
+			const next = queue.shift()
+			if (next) {
+				next.taken()
+				yield next.buf
+			} else if (ended) {
+				if (failure) throw failure
+				return
+			} else await new Promise((resolve) => (wake = resolve))
+		}
+	}
+	return {
+		chunks: Readable.from(chunks(), {objectMode: false}),
+		async stop() {
+			stopped = true
+			for (const next of queue.splice(0)) next.taken()
+			await source
+		},
+	}
+}
+
+export async function pullToScratch({connector, from, work, name, size}) {
+	if (typeof connector?.pullBackup !== 'function' || !streamable(size)) return false
+	if (work.streamEndpoint && await relayStream({connector, from, to: work.streamEndpoint(name), size})) return true
+	const pulled = pulledChunks(connector, from, size)
+	try {
+		await writeScratchStream(work, name, pulled.chunks)
+		return true
+	} catch (error) {
+		if (noChannel(error, from.spec)) return false
+		throw error
+	} finally {
+		await pulled.stop()
+	}
 }
 
 async function pushStream({connector, to, size, read}) {
@@ -556,10 +638,10 @@ function joinedScratch({place, connector, guest}) {
 				await fh.close()
 			}
 		},
-		async getFile(name, localPath) {
+		async getFile(name, localPath, {mode} = {}) {
 			const file = scratchName(name)
 			const size = await this.stat(file)
-			if (await viaChannel(size, 'pullBackup', () => pullStreamToFile({connector, from: endpoint(file), path: localPath, size}))) return
+			if (await viaChannel(size, 'pullBackup', () => pullStreamToFile({connector, from: endpoint(file), path: localPath, size, mode}))) return
 			await replaceFile(localPath, async (out) => {
 				let offset = 0
 				while (offset < size) {
@@ -569,7 +651,7 @@ function joinedScratch({place, connector, guest}) {
 					offset += chunk.length
 				}
 				if (offset !== size) throw stoppedEarly()
-			})
+			}, mode)
 		},
 		async convert(src, dest, diskSizeGb) {
 			await call('scratch-convert', {src: scratchName(src), dest: scratchName(dest), diskSizeGb: Number(diskSizeGb) || 0}, 6 * 60 * 60_000 + 5 * 60_000)
@@ -620,7 +702,26 @@ export async function deleteScratchFile({place, password, name, dataDir, dropJoi
 	if (place.kind === 'joined' && dropJoined) await dropJoined(place.computerId, join(place.path, name))
 }
 
-export async function copyAcross(from, to) {
+export async function copyAcross(from, to, {mode} = {}) {
 	await mkdir(join(to, '..'), {recursive: true, mode: 0o700}).catch(() => {})
-	await replaceFile(to, (out) => pipeline(createReadStream(from), out.createWriteStream()))
+	if (mode === undefined) {
+		await replaceFile(to, (out) => pipeline(createReadStream(from), out.createWriteStream()))
+		return
+	}
+	await replaceFile(to, async (out) => {
+		let offset = 0
+		for await (const chunk of createReadStream(from)) {
+			await writeAll(out, chunk, offset)
+			offset += chunk.length
+		}
+	}, mode)
+}
+
+export async function syncFile(path) {
+	const fh = await open(path, 'r')
+	try {
+		await fh.sync()
+	} finally {
+		await fh.close()
+	}
 }

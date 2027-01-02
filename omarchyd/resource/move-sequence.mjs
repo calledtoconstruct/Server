@@ -45,6 +45,7 @@ export function createMoveSequence({machines, containers, resource}) {
 				const stepCount = (chosen.flags[index] ? plan.scratchSteps : plan.plainSteps).length
 				const waitCtx = {auth: ctx?.auth}
 				const internal = {resourceResume: true, resourceSequence: true, useScratch: chosen.flags[index]}
+				if (chosen.flags[index] && plan.kind !== 'container') internal.directMove = !plan.scratchSteps.some((step) => step.operation === 'guest.move.copy')
 				if (plan.kind === 'container') {
 					await containers.procedures['containers.move'].run(withInternal({
 						name: plan.name,

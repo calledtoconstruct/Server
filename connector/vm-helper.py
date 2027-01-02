@@ -9,6 +9,7 @@ import re
 import shutil
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -26,7 +27,7 @@ VERBS = frozenset([
     "snap-create", "snap-apply", "snap-delete", "snap-list",
     "backup", "backup-list", "backup-read", "backup-delete", "backup-import",
     "backup-files", "backup-chunk", "backup-put", "backup-retag", "migrate-probe",
-    "guest-copy", "monitor", "usb-list", "attach-device", "detach-device", "dumpxml",
+    "guest-copy", "guest-files", "monitor", "usb-list", "attach-device", "detach-device", "dumpxml",
 ])
 ARITY = {
     "status": (0, 0),
@@ -73,6 +74,7 @@ ARITY = {
     "backup-retag": (2, 2),
     "migrate-probe": (0, 0),
     "guest-copy": (0, 0),
+    "guest-files": (1, 1),
     "monitor": (1, 1),
     "usb-list": (0, 0),
     "attach-device": (1, 1),
@@ -2220,13 +2222,123 @@ def do_backup_put(args, stdin, data_dir):
         os.close(fd)
     return "ok"
 
+QCOW_DIRTY = 1
+QCOW_CORRUPT = 2
+QCOW_EXTERNAL = 4
+QCOW_KNOWN = 0b11111
+
+def qcow_header(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as fh:
+        head = fh.read(104)
+    if len(head) < 72 or head[:4] != b"QFI\xfb":
+        return None
+    version, backing_offset, backing_size = struct.unpack(">IQI", head[4:20])
+    if version not in (2, 3) or (version == 3 and len(head) < 104):
+        return None
+    return {
+        "backing": bool(backing_offset or backing_size),
+        "encrypted": struct.unpack(">I", head[32:36])[0] != 0,
+        "snapshots": struct.unpack(">I", head[60:64])[0],
+        "features": struct.unpack(">Q", head[72:80])[0] if version == 3 else 0,
+    }
+
+def standalone_qcow(run, path, moving=False):
+    head = qcow_header(path)
+    if head is None or head["backing"] or head["encrypted"]:
+        return False
+    refused = QCOW_CORRUPT | QCOW_EXTERNAL | ~QCOW_KNOWN | (QCOW_DIRTY if moving else 0)
+    if head["features"] & refused or (moving and head["snapshots"]):
+        return False
+    try:
+        info = json.loads(run("qemu-img", ["info", "--output=json", "-f", "qcow2", path]) or "")
+    except (HelperError, ValueError):
+        return False
+    if not isinstance(info, dict) or info.get("format") != "qcow2":
+        return False
+    if info.get("backing-filename") or info.get("full-backing-filename") or info.get("encrypted"):
+        return False
+    specific = (info.get("format-specific") or {}).get("data") or {}
+    if specific.get("data-file") or specific.get("corrupt"):
+        return False
+    return not (moving and (info.get("snapshots") or info.get("dirty-flag")))
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+def plain_file_size(path):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return 0
+    return st.st_size if stat.S_ISREG(st.st_mode) and st.st_nlink == 1 else 0
+
+def do_guest_files(args, stdin, run, data_dir):
+    guest_id = parse_guest_id(args[0])
+    if isinstance(stdin, str) and len(stdin) > 1_000_000:
+        raise HelperError("That request is too large")
+    body = read_object(stdin)
+    if set(body) - {"disks", "seed", "hash"}:
+        raise HelperError("Unexpected field")
+    seed = body.get("seed", False)
+    hashed = body.get("hash", False)
+    disks = body.get("disks")
+    if type(seed) is not bool or type(hashed) is not bool or not isinstance(disks, list) or not disks or len(disks) > 16:
+        raise HelperError("Invalid disk file")
+    wanted = []
+    for disk in disks:
+        if not isinstance(disk, dict) or set(disk) - {"id", "file"}:
+            raise HelperError("Invalid disk")
+        disk_id = disk.get("id")
+        if not isinstance(disk_id, str) or DISK_ID.fullmatch(disk_id) is None:
+            raise HelperError("Invalid disk")
+        wanted.append(("%s.qcow2" % disk_id, parse_qcow_name(disk.get("file"))))
+    not_ready = json.dumps({"ready": False, "files": []})
+    guest = guest_root(data_dir, guest_id)
+    if list_states(run).get(domain(guest_id)) not in (None, "shut off"):
+        return not_ready
+    if os.path.islink(guest) or not os.path.isdir(guest):
+        return not_ready
+    files = []
+    for name, file in wanted:
+        path = os.path.join(guest, file)
+        size = plain_file_size(path)
+        if not size or re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*", file) is None:
+            return not_ready
+        try:
+            if not standalone_qcow(run, path, moving=True):
+                return not_ready
+        except OSError:
+            return not_ready
+        files.append({"name": name, "file": file, "size": size})
+    if seed:
+        size = plain_file_size(os.path.join(guest, "seed.iso"))
+        if size:
+            files.append({"name": "seed.iso", "file": "seed.iso", "size": size})
+    if hashed:
+        for row in files:
+            row["sha256"] = file_sha256(os.path.join(guest, row["file"]))
+        if list_states(run).get(domain(guest_id)) not in (None, "shut off"):
+            return not_ready
+    return json.dumps({"ready": True, "files": files})
+
 def do_backup_import(args, stdin, run, data_dir):
     dest_id = parse_guest_id(args[0])
     if isinstance(stdin, str) and len(stdin) > 1_000_000:
         raise HelperError("That backup is too large")
     body = read_object(stdin)
-    if set(body) - {"backupId", "disks"}:
+    if set(body) - {"backupId", "disks", "adopt"}:
         raise HelperError("Unexpected field")
+    adopt = body.get("adopt", False)
+    if type(adopt) is not bool:
+        raise HelperError("Invalid backup")
     backup_id = parse_backup_id(body.get("backupId"))
     disks = body.get("disks")
     if not isinstance(disks, list) or not disks or len(disks) > 16:
@@ -2249,7 +2361,21 @@ def do_backup_import(args, stdin, run, data_dir):
         dest_name = "disk.qcow2" if disk_id == "disk0" else "%s.qcow2" % disk_id
         parse_qcow_name(dest_name)
         planned.append((src, dest_name))
+    seed = os.path.join(src_dir, "seed.iso")
+    seed = seed if not os.path.islink(seed) and os.path.isfile(seed) else None
+    if adopt:
+        refuse_symlink(guest_root(data_dir, dest_id))
+        for src, _dest_name in planned:
+            if not plain_file_size(src) or not standalone_qcow(run, src):
+                raise HelperError("That disk isn’t a standalone qcow2 image")
     dest = ensure_dir(guest_root(data_dir, dest_id))
+    if adopt:
+        for _src, dest_name in planned:
+            refuse_symlink(os.path.join(dest, dest_name))
+        for src, dest_name in planned:
+            os.chmod(src, 0o600)
+            os.replace(src, os.path.join(dest, dest_name))
+        planned = []
     for src, dest_name in planned:
         final = require_inside(os.path.join(dest, dest_name), dest)
         part = final + ".part"
@@ -2258,6 +2384,14 @@ def do_backup_import(args, stdin, run, data_dir):
             os.remove(part)
         run("qemu-img", ["convert", "-O", "qcow2", src, part])
         finish_part(part, final)
+    if seed:
+        final = os.path.join(dest, "seed.iso")
+        refuse_symlink(final)
+        part = final + ".part"
+        refuse_symlink(part)
+        shutil.copyfile(seed, part)
+        os.chmod(part, 0o600)
+        os.replace(part, final)
     return "ok"
 
 def do_guest_copy(stdin, run, data_dir):
@@ -2523,6 +2657,8 @@ def handle(verb, args, stdin=None, run=None, fetch=None, data_dir=None, kvm_path
         return do_backup_put(args, stdin, data_dir)
     if verb == "backup-retag":
         return do_backup_retag(args, data_dir)
+    if verb == "guest-files":
+        return do_guest_files(args, stdin, run, data_dir)
     if verb == "guest-copy":
         return do_guest_copy(stdin, run, data_dir)
     if verb == "monitor":

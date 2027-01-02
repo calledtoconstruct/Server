@@ -201,7 +201,7 @@ test('scratch offers for machines keep their locations', async (t) => {
 	assert.deepEqual(places({steps: (await env.machines.movePlan({id: 'aaaaaaaa', hostId: DEST})).scratchSteps}), moved)
 	g.state.rejectPlain = true
 	const other = join(env.vms, 'bbbbbbbb')
-	assert.deepEqual(places(await held(env, g, 'machines.exchange', SWAP)), [null, onPool, onPool, other, other, null])
+	assert.deepEqual(places(await held(env, g, 'machines.exchange', SWAP)), [null, onPool, other, onPool, other, null])
 })
 
 test('an exchange refuses scratch on the same pool', async (t) => {

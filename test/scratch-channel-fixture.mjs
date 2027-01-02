@@ -1,9 +1,20 @@
+import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
 
 import {RpcError} from '../omarchyd/rpc.mjs'
 
 export const sha256 = (data) => createHash('sha256').update(data).digest('hex')
 const FRAME = 256 * 1024
+
+export function assertSameBytes(actual, expected) {
+	if (Array.isArray(expected)) {
+		assert.equal(actual.length, expected.length)
+		expected.forEach((bytes, i) => assertSameBytes(actual[i], bytes))
+		return
+	}
+	// A failed deepEqual on large buffers builds a diff that can exhaust memory.
+	assert.ok(Buffer.isBuffer(actual) && actual.equals(expected), `bytes differ: got ${actual?.length ?? actual}, expected ${expected.length}`)
+}
 
 export function channelKey(id, spec) {
 	return [id, spec.store, spec.backupId ?? '', spec.name].join(':')

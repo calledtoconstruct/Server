@@ -11,7 +11,7 @@ import {createContainers} from '../omarchyd/containers.mjs'
 import {createMachines} from '../omarchyd/machines.mjs'
 import {withInternal} from '../omarchyd/resource/internal.mjs'
 import {SCRATCH_CHUNK} from '../omarchyd/resource/scratch-files.mjs'
-import {channelKey, fakeChannel, sha256} from './scratch-channel-fixture.mjs'
+import {assertSameBytes, channelKey, fakeChannel, sha256} from './scratch-channel-fixture.mjs'
 
 const SOURCE = 'abc123abc123'
 const DEST = 'def456def456'
@@ -151,7 +151,7 @@ test('a download of known size streams to joined scratch and back', async (t) =>
 	assert.deepEqual(routes(env.channel), [`push ${HOLD} scratch`, `pull ${HOLD} scratch`])
 	assert.equal(env.channel.streams[0].size, env.body.length)
 	assert.deepEqual(chunked(env.channel), [])
-	assert.deepEqual(await readFile(join(env.dataDir, 'machines', 'vms', id, 'disk.qcow2')), env.body)
+	assertSameBytes(await readFile(join(env.dataDir, 'machines', 'vms', id, 'disk.qcow2')), env.body)
 })
 
 test('a download without a trustworthy size is written in full chunks', async (t) => {
@@ -169,7 +169,7 @@ test('a remote create relays the disk from joined scratch over the channel', asy
 	await env.create({hostId: DEST})
 	assert.deepEqual(routes(env.channel).slice(1).sort(), [`pull ${HOLD} scratch`, `push ${DEST} vm`])
 	assert.deepEqual(chunked(env.channel), [])
-	assert.deepEqual(env.connector.landed.get(DEST), env.body)
+	assertSameBytes(env.connector.landed.get(DEST), env.body)
 	assert.deepEqual([...env.channel.files.keys()].filter((key) => key.startsWith(HOLD)), [])
 })
 
@@ -177,7 +177,7 @@ test('a remote create falls back to chunks when one side is older', async (t) =>
 	const env = await createEnv(t, {channel: fakeChannel({old: [DEST]})})
 	await env.create({hostId: DEST})
 	assert.equal(env.channel.verbs().includes('vm-backup-put'), true)
-	assert.deepEqual(env.connector.landed.get(DEST), env.body)
+	assertSameBytes(env.connector.landed.get(DEST), env.body)
 })
 
 const machine = (id, file, hostId = 'server') => ({
@@ -224,7 +224,7 @@ test('a move from this server through joined scratch streams both legs', async (
 	await env.move(DEST)
 	assert.deepEqual(routes(env.channel).slice(0, 3).sort(), [`pull ${HOLD} scratch`, `push ${HOLD} scratch`, `push ${DEST} vm`].sort())
 	assert.deepEqual(chunked(env.channel), [])
-	assert.deepEqual(env.connector.landed.get(DEST), env.body)
+	assertSameBytes(env.connector.landed.get(DEST), env.body)
 })
 
 test('a move between joined computers through joined scratch streams both legs', async (t) => {
@@ -232,7 +232,7 @@ test('a move between joined computers through joined scratch streams both legs',
 	await env.move(DEST)
 	assert.deepEqual([...new Set(routes(env.channel))].sort(), [`pull ${SOURCE} vm`, `push ${HOLD} scratch`, `pull ${HOLD} scratch`, `push ${DEST} vm`].sort())
 	assert.deepEqual(chunked(env.channel), [])
-	assert.deepEqual(env.connector.landed.get(DEST), env.body)
+	assertSameBytes(env.connector.landed.get(DEST), env.body)
 })
 
 test('a move onto this server through joined scratch streams both legs', async (t) => {
@@ -240,7 +240,7 @@ test('a move onto this server through joined scratch streams both legs', async (
 	await env.move('server')
 	assert.deepEqual([...new Set(routes(env.channel))].sort(), [`pull ${SOURCE} vm`, `push ${HOLD} scratch`, `pull ${HOLD} scratch`].sort())
 	assert.deepEqual(chunked(env.channel), [])
-	assert.deepEqual(await readFile(env.disk('abcd1234')), env.body)
+	assertSameBytes(await readFile(env.disk('abcd1234')), env.body)
 })
 
 test('a move falls back to chunks for an older connector', async (t) => {
@@ -248,7 +248,7 @@ test('a move falls back to chunks for an older connector', async (t) => {
 	await env.move(DEST)
 	assert.equal(env.channel.verbs().includes('vm-backup-chunk'), true)
 	assert.equal(env.channel.verbs().includes('vm-backup-put'), true)
-	assert.deepEqual(env.connector.landed.get(DEST), env.body)
+	assertSameBytes(env.connector.landed.get(DEST), env.body)
 })
 
 test('an exchange verifies its scratch copies with the connector’s hash', async (t) => {
@@ -261,7 +261,7 @@ test('an exchange verifies its scratch copies with the connector’s hash', asyn
 	await env.machines.procedures['machines.exchange'].run({firstId: 'abcd1234', secondId: 'abcd5678'})
 	assert.equal(env.channel.verbs().filter((verb) => verb === 'scratch-hash').length, 2)
 	assert.deepEqual(chunked(env.channel), [])
-	assert.deepEqual(await readFile(env.disk('abcd1234')), env.other)
+	assertSameBytes(await readFile(env.disk('abcd1234')), env.other)
 })
 
 const WEB = {name: 'web', type: 'container', status: 'Stopped', config: {}, devices: {}, expanded_devices: {root: {type: 'disk', path: '/', size: '8GiB'}}}
@@ -325,7 +325,7 @@ test('a container export is written in full chunks, hashed on the connector, and
 	assert.deepEqual(chunked(env.channel).map((call) => [call.verb, Buffer.from(call.args.data ?? '', 'base64').length]), [['scratch-write', SCRATCH_CHUNK], ['scratch-write', SCRATCH_CHUNK], ['scratch-write', 55]])
 	assert.equal(env.channel.verbs().includes('scratch-hash'), true)
 	assert.deepEqual(routes(env.channel).slice(0, 2).sort(), [`pull ${HOLD} scratch`, `push ${DEST} lxc`].sort())
-	assert.deepEqual(env.landed.body, env.body)
+	assertSameBytes(env.landed.body, env.body)
 	assert.equal(env.landed.side, `${sha256(env.body)}\n`)
 })
 

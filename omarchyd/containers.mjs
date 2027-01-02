@@ -1693,7 +1693,7 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 	const containerCopyAt = (hostId) => claimAt(hostId, 'containers', backupsDir)
 	async function containerMoveClaims({guestBytes, sourceId, destId}) {
 		const move = {guestBytes, sourceId, destId, sourceAt: await containerAt(sourceId), destAt: await containerAt(destId), copyAt: containerCopyAt(sourceId)}
-		const place = scratchPlace()
+		const place = sourceId === 'server' ? scratchPlace() : null
 		return {plain: moveClaims(move), scratch: place ? moveWorkClaims({...move, scratch: place, needed: true}) : null}
 	}
 	async function containerMoveProposal({guestBytes, sourceId, destId}) {
@@ -3067,7 +3067,9 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 		const side = `${file}.sha256`
 		const data = Buffer.from(`${hash}\n`).toString('base64')
 		if (isServerDest(host)) {
-			await writeFs(join(serverCopyDir(file), side), `${hash}\n`, {mode: 0o600})
+			const remote = moveScratchRemote.get(file)
+			if (remote) await remote.writeChunk(side, 0, `${hash}\n`)
+			else await writeFs(join(serverCopyDir(file), side), `${hash}\n`, {mode: 0o600})
 			return
 		}
 		try {
@@ -3250,6 +3252,11 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 	}
 	async function writeContainerChunk(host, file, offset, data) {
 		if (isServerDest(host)) {
+			const remote = moveScratchRemote.get(file)
+			if (remote) {
+				await remote.writeChunk(file, offset, Buffer.from(String(data ?? ''), 'base64'))
+				return
+			}
 			const dir = serverCopyDir(file)
 			await mkdir(dir, {recursive: true, mode: 0o700})
 			const path = join(dir, file)
@@ -3283,6 +3290,9 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 			streamed = Boolean(held.streamEndpoint) && await relayStream({connector, from: held.streamEndpoint(file), to: {id: dest, spec: {store: 'lxc', name: file}}, size, onBytes: report})
 		} else if (isServerDest(source) && !isServerDest(dest)) {
 			streamed = await pushLxcBackupFile(dest, file, join(serverCopyDir(file), file), report)
+		} else if (!isServerDest(source) && isServerDest(dest) && moveScratchRemote.has(file)) {
+			const into = moveScratchRemote.get(file)
+			streamed = Boolean(into.streamEndpoint) && await relayStream({connector, from: {id: source, spec: {store: 'lxc', name: file}}, to: into.streamEndpoint(file), size, onBytes: report})
 		} else if (!isServerDest(source) && isServerDest(dest)) {
 			const dir = serverCopyDir(file)
 			await mkdir(dir, {recursive: true, mode: 0o700})
@@ -4662,7 +4672,9 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 		const work = await mkdtemp(join(dir, '.restore-'))
 		const tmp = join(work, file)
 		try {
-			await copyFile(join(dir, file), tmp)
+			const remote = moveScratchRemote.get(file)
+			if (remote) await remote.getFile(file, tmp)
+			else await copyFile(join(dir, file), tmp)
 			const share = await scrubInstanceBackup(tmp)
 			await importInstanceBackup(tmp, asName)
 			return share

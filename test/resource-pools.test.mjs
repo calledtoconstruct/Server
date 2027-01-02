@@ -221,7 +221,7 @@ test('claim builders tag disk claims with a location', () => {
 	const create = {img: {sizeMb: 1}, diskSizeGb: 1, memoryGb: 1, at: '/d', downloadAt: '/i', scratch: {kind: 'nas'}, needed: true}
 	assert.deepEqual(flat(claims.createWorkClaims(create)), [null, '/d', null])
 	assert.deepEqual(flat(claims.createWorkClaims({...create, kind: 'manual'})), [null, '/i', '/d', null])
-	assert.deepEqual(flat(claims.likeKindClaims({guestBytes: 5, firstAt: '/1', secondAt: '/2'})), [null, '/1', '/1', '/2', '/2', null])
+	assert.deepEqual(flat(claims.likeKindClaims({guestBytes: 5, firstAt: '/1', secondAt: '/2'})), [null, '/1', '/2', '/1', '/2', null])
 	assert.deepEqual(flat(claims.likeKindClaims({guestBytes: 5, scratch: false, free: {server: 100}, firstAt: '/1', secondAt: '/2', copyAt: '/m'})), ['/m', '/m'])
 })
 

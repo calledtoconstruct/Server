@@ -43,6 +43,8 @@ const LXC_BACKUP_FILE = /^([a-z]([a-z0-9-]{0,61}[a-z0-9])?)--(\d{8}T\d{6}Z)\.tar
 const STORE_SOURCE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
 const SCRATCH_FILE = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,179}$/
 const SCRATCH_GUESTS = new Set(['vms', 'containers'])
+const GUEST_ID = /^[a-f0-9]{8}$/
+const GUEST_FILE = /^(?:[A-Za-z0-9_-][A-Za-z0-9._-]{0,57}\.qcow2|seed\.iso)$/
 // Keep about 2 MiB in flight at most, and grow that with the round trip so a slower link
 // still fills. Four chunks is the floor the file channel already used.
 export function transferWindow(rttMs, chunk = FILE_CHUNK) {
@@ -81,6 +83,11 @@ function cleanBackupOpen(input) {
 		const parts = path.split('/').filter(Boolean)
 		if (!STORE_SOURCE.test(source) || !parts.length || parts.some((part) => part === '.' || part === '..' || part.includes('\0') || part.length > 200)) return null
 		return {kind: 'backup', mode, store, source, path: parts.join('/')}
+	}
+	if (store === 'guest') {
+		const {guestId, name} = input
+		if (mode !== 'read' || typeof guestId !== 'string' || !GUEST_ID.test(guestId) || typeof name !== 'string' || !GUEST_FILE.test(name)) return null
+		return {kind: 'backup', mode, store, guestId, name}
 	}
 	if (store === 'scratch') {
 		const {guest, folder, name} = input
