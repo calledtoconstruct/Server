@@ -13,13 +13,17 @@ function measure(html) {
 	const dir = mkdtempSync(join(tmpdir(), 'ui-consistency-'))
 	const page = join(dir, 'page.html')
 	writeFileSync(page, html)
-	const dumped = spawnSync(
+	const dump = () => spawnSync(
 		'chromium',
 		['--headless', '--disable-gpu', '--no-sandbox', '--allow-file-access-from-files', '--virtual-time-budget=2000', '--dump-dom', pathToFileURL(page).href],
 		{encoding: 'utf8', timeout: 20000},
 	)
-	assert.equal(dumped.status, 0, dumped.stderr || dumped.stdout)
-	const match = dumped.stdout.match(/<pre id="metrics">([^<]*)<\/pre>/)
+	const metrics = (out) => out.stdout?.match(/<pre id="metrics">([^<]*)<\/pre>/)
+	let dumped = dump()
+	// The first Chromium start on a CI runner can outlast the timeout.
+	if (dumped.error?.code === 'ETIMEDOUT' || !metrics(dumped)) dumped = dump()
+	assert.equal(dumped.status, 0, dumped.stderr || dumped.stdout || String(dumped.error))
+	const match = metrics(dumped)
 	assert.ok(match, dumped.stdout.slice(0, 400))
 	return JSON.parse(match[1].replace(/&quot;/g, '"'))
 }
