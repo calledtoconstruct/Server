@@ -162,6 +162,7 @@ export function createFacts({readLocal, readJoined, listJoined, readScratch} = {
 
 	function markLeft(id) {
 		const row = ensure(id)
+		row.slow = false
 		if (row.state === 'current' || row.state === 'suspect') row.state = 'suspect'
 		else row.state = 'missing'
 	}
@@ -175,11 +176,12 @@ export function createFacts({readLocal, readJoined, listJoined, readScratch} = {
 		const row = ensure(id)
 		let raw = null
 		try {
-			raw = id === 'server' ? await readLocal(locations) : id === 'scratch' ? await readScratch?.() : await readJoined(id, locations)
+			raw = id === 'server' ? await readLocal(locations) : id === 'scratch' ? await readScratch?.(locations) : await readJoined(id, locations)
 		} catch {
 			raw = null
 		}
-		if (!raw || (id === 'scratch' && !reading(raw.disk))) {
+		row.slow = raw?.slow === true
+		if (!raw || raw.unread || (id === 'scratch' && !reading(raw.disk))) {
 			row.state = id === 'scratch' ? 'missing' : row.scanId ? 'suspect' : 'missing'
 			if (id === 'scratch') row.resources = {disk: null, memory: null}
 			return snapshot().machines[id]
@@ -216,6 +218,7 @@ export function createFacts({readLocal, readJoined, listJoined, readScratch} = {
 					memory: row.resources.memory ? {...row.resources.memory} : null,
 				},
 				...(row.pools ? {pools: copyPools(row.pools)} : {}),
+				...(row.slow ? {slow: true} : {}),
 			}
 		}
 		return out

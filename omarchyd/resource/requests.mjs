@@ -64,7 +64,7 @@ function redacted(text, input) {
 	return out
 }
 
-export function createRequests({ledger, facts, scratch, reconnectWaitMs = 60_000}) {
+export function createRequests({ledger, facts, scratch, reconnectWaitMs = 60_000, slowRetryMs = 5000, slowWaitMs = 10 * 60_000}) {
 	const scopes = new AsyncLocalStorage()
 	const replays = new AsyncLocalStorage()
 	const waiting = new Map()
@@ -76,6 +76,8 @@ export function createRequests({ledger, facts, scratch, reconnectWaitMs = 60_000
 	let deadline = 0
 	let timer = null
 	let closed = false
+	let slow = null
+	let slowTimer = null
 
 	async function restore() {
 		for (const job of ledger.unfinished().jobs) {
@@ -161,6 +163,23 @@ export function createRequests({ledger, facts, scratch, reconnectWaitMs = 60_000
 		return true
 	}
 
+	function waitsOut(id) {
+		if (closed) return true
+		const now = Date.now()
+		if (slow?.id !== id) slow = {id, since: now, delay: slowRetryMs}
+		const left = slow.since + slowWaitMs - now
+		if (left <= 0) return false
+		if (!slowTimer) {
+			slowTimer = setTimeout(() => {
+				slowTimer = null
+				if (!closed) void (outside ?? ((run) => run()))(drainSoon)
+			}, Math.min(left, slow.delay))
+			slowTimer.unref?.()
+			slow.delay = Math.min(slow.delay * 2, Math.max(slowRetryMs, 60_000))
+		}
+		return true
+	}
+
 	async function abandon(id, note) {
 		if (ledger.job(id)?.state === 'running') await ledger.release(id, note)
 		await drainSoon()
@@ -229,6 +248,8 @@ export function createRequests({ledger, facts, scratch, reconnectWaitMs = 60_000
 		closed = true
 		clearTimeout(timer)
 		timer = null
+		clearTimeout(slowTimer)
+		slowTimer = null
 	}
 
 	return {
@@ -245,6 +266,7 @@ export function createRequests({ledger, facts, scratch, reconnectWaitMs = 60_000
 		serving,
 		forget,
 		defers,
+		waitsOut,
 		start,
 		pending,
 		serve,

@@ -59,7 +59,7 @@ function text(value) {
 	return out || ''
 }
 
-export function createScratch({file, secretsFile, unmountNas = null}) {
+export function createScratch({file, secretsFile, unmountNas = null, checkJoined = null}) {
 	let saved = {kind: 'none'}
 	let password = ''
 	let queue = Promise.resolve()
@@ -119,6 +119,7 @@ export function createScratch({file, secretsFile, unmountNas = null}) {
 			next.path = next.path.replace(/\/+$/, '') || '/'
 			if (!next.computerId || !next.path.startsWith('/') || next.path === '/' || next.path.split('/').some((part) => part === '.' || part === '..')) throw new RpcError('BAD_REQUEST', 'Choose a joined computer and a folder on it for scratch.')
 			checkScratchPath(next.path, {joined: true})
+			await checkJoined?.(next)
 		} else {
 			Object.assign(next, cleanMountNas(input))
 			nextPassword = nasPassword(input, next)

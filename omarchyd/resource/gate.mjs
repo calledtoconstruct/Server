@@ -228,6 +228,7 @@ export function createGate({facts, ledger, commit, evaluateOnly, requests = null
 			} else await facts.scanAll()
 			if (resumable && requests.defers(next, snap)) return
 			const verdict = evaluateOnly({steps: next.steps}, advanceLedger(), snap)
+			if (verdict.verdict !== 'approve' && (next.steps ?? []).some((step) => snap?.machines?.[step?.machineId]?.slow) && requests?.waitsOut?.(next.id)) return
 			const waiter = waiters.get(next.id)
 			if (resumable && verdict.verdict !== 'approve') {
 				requests.forget(next.id)

@@ -8847,6 +8847,7 @@ def open_guest_channel(conn, ch, spec):
 _facts_lock = threading.Lock()
 _facts_busy = {}
 _FACTS_UNLOCATED = "unlocated"
+_FACTS_TIMEOUT = 3.0
 
 
 def _begin_facts(key, fn):
@@ -8966,6 +8967,14 @@ def _facts_role(locate, mounts):
     return _facts_reading(_facts_nearest(path), mounts)
 
 
+def _facts_folder(folder, mounts):
+    real = resolve_scratch_folder(folder)
+    sdir = open_scratch_dir(folder)
+    if sdir is not None:
+        sdir.close()
+    return _facts_reading(real, mounts)
+
+
 def resource_facts(args, allowed):
     args = args if isinstance(args, dict) else {}
     mounts = _facts_mounts()
@@ -8975,8 +8984,9 @@ def resource_facts(args, allowed):
             guest = next((name for name in SCRATCH_GUESTS if (allowed or {}).get(name)), "vms")
         require_scratch_guest(allowed, guest)
         folder = check_scratch_path(args["folder"])
-        job = _begin_facts(("folder", folder), lambda: _facts_reading(resolve_scratch_folder(folder), mounts))
-        job["done"].wait(_STAT_TIMEOUT)
+        job = _begin_facts(("folder", folder), lambda: _facts_folder(folder, mounts))
+        if not job["done"].wait(_FACTS_TIMEOUT):
+            return {"disk": None, "slow": ["disk"]}
         if isinstance(job["error"], RuntimeError):
             raise job["error"]
         return {"disk": job["value"]}
@@ -8988,11 +8998,16 @@ def resource_facts(args, allowed):
     if not (IS_WINDOWS or IS_MAC):
         for role, locate in (("vms", lambda: os.path.join(DATA_DIR, "vms")), ("containers", lambda: _facts_incus(mounts)), ("apps", _facts_apps)):
             roles[role] = _begin_facts(role, lambda locate=locate: _facts_role(locate, mounts))
-    deadline = time.monotonic() + _STAT_TIMEOUT
-    for job in [main, *roles.values()]:
-        job["done"].wait(max(0.0, deadline - time.monotonic()))
-    found = {role: job["value"] for role, job in roles.items() if job["value"] != _FACTS_UNLOCATED}
-    return {"memory": memory, "disk": main["value"], "roles": found}
+    deadline = time.monotonic() + _FACTS_TIMEOUT
+    slow = []
+    for name, job in [("disk", main), *roles.items()]:
+        if not job["done"].wait(max(0.0, deadline - time.monotonic())):
+            slow.append(name)
+    found = {role: None if role in slow else job["value"] for role, job in roles.items() if role in slow or job["value"] != _FACTS_UNLOCATED}
+    answer = {"memory": memory, "disk": None if "disk" in slow else main["value"], "roles": found}
+    if slow:
+        answer["slow"] = slow
+    return answer
 
 
 ACTIONS = {"plugin-install": plugin_install, "plugin-remove": plugin_remove, "theme-set": theme_set, "reboot": reboot, "shutdown": shutdown, "suspend": suspend, "host-logs": host_logs, "sign-ins": sign_in_loginctl, "processes-list": processes_list, "processes-end": processes_end, "lan-link": lan_link}

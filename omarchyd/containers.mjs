@@ -1694,7 +1694,7 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 	async function containerMoveClaims({guestBytes, sourceId, destId}) {
 		const move = {guestBytes, sourceId, destId, sourceAt: await containerAt(sourceId), destAt: await containerAt(destId), copyAt: containerCopyAt(sourceId)}
 		const place = sourceId === 'server' ? scratchPlace() : null
-		return {plain: moveClaims(move), scratch: place ? moveWorkClaims({...move, scratch: place, needed: true}) : null}
+		return {plain: moveClaims(move), scratch: place ? moveWorkClaims({...move, scratch: place, needed: true, guest: 'containers'}) : null}
 	}
 	async function containerMoveProposal({guestBytes, sourceId, destId}) {
 		const {plain, scratch} = await containerMoveClaims({guestBytes, sourceId, destId})

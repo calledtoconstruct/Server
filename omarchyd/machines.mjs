@@ -515,12 +515,12 @@ export function createMachines({dataDir, catalogUrl = CATALOG_URL, fetchImpl = f
 		const plain = resourceScratch ? createWorkClaims({img, diskSizeGb, memoryGb, cached, kind, scratch: {kind: 'none'}, machineId, ...where}) : vmCreateClaims({img, diskSizeGb, memoryGb, cached, kind, ...where})
 		const place = scratchPlace()
 		const proposal = {operation: 'vm.create', machineId, ...plain}
-		if (place) proposal.scratchProposal = createWorkClaims({img, diskSizeGb, memoryGb, cached, kind, scratch: place, machineId, needed: true, ...where})
+		if (place) proposal.scratchProposal = createWorkClaims({img, diskSizeGb, memoryGb, cached, kind, scratch: place, machineId, needed: true, guest: 'vms', ...where})
 		return proposal
 	}
 	async function moveClaimsOf(m, dest, {adopt = true} = {}) {
 		const sourceId = hostOf(m)
-		const move = {guestBytes: guestBytes(m), sourceId, destId: dest, sourceAt: await diskAt(m), destAt: vmAt(dest), copyAt: vmAt(sourceId, join(base, 'move'))}
+		const move = {guestBytes: guestBytes(m), guest: 'vms', sourceId, destId: dest, sourceAt: await diskAt(m), destAt: vmAt(dest), copyAt: vmAt(sourceId, join(base, 'move'))}
 		const place = scratchPlace()
 		const plain = moveClaims(move)
 		if (!place) return {plain, scratch: null}
@@ -7380,6 +7380,7 @@ function domainXml(m, kvm, uuid = '') {
 			firstHost: 'server',
 			secondHost: 'server',
 			scratch,
+			guest: 'vms',
 			...where,
 			free: {server: room},
 		})

@@ -11,6 +11,7 @@ import agent
 
 Stat = namedtuple("Stat", "f_blocks f_frsize f_bfree f_bavail")
 Usage = namedtuple("Usage", "total used free")
+FACTS_TIMEOUT = getattr(agent, "_FACTS_TIMEOUT", 0)
 
 
 def dispatch(allowed, args=None):
@@ -52,6 +53,7 @@ class ResourceFacts(unittest.TestCase):
         self.patch(mock.patch("shutil.which", lambda name, *a, **k: f"/usr/bin/{name}" if name in self.tools else None))
         self.patch(mock.patch("os.statvfs", self.statvfs))
         self.patch(mock.patch.object(agent, "_STAT_TIMEOUT", 0.2))
+        self.patch(mock.patch.object(agent, "_FACTS_TIMEOUT", 0.2))
 
     def patch(self, patcher):
         patcher.start()
@@ -129,6 +131,7 @@ class ResourceFacts(unittest.TestCase):
         data = dispatch({})["data"]
         self.assertLess(time.monotonic() - started, 3)
         self.assertIsNone(data["roles"]["containers"])
+        self.assertEqual(data["slow"], ["containers"])
         self.assertEqual(data["roles"]["vms"], self.reading(200, "tank"))
         self.assertIsNone(dispatch({})["data"]["roles"]["containers"])
         gate.set()
@@ -168,8 +171,26 @@ class ResourceFacts(unittest.TestCase):
         gate = self.stuck[self.scratch] = threading.Event()
         self.addCleanup(gate.set)
         started = time.monotonic()
-        self.assertEqual(dispatch({"vms": True}, {"folder": self.scratch})["data"], {"disk": None})
+        self.assertEqual(dispatch({"vms": True}, {"folder": self.scratch})["data"], {"disk": None, "slow": ["disk"]})
         self.assertLess(time.monotonic() - started, 3)
+
+    def test_facts_wait_longer_than_metrics(self):
+        self.assertGreaterEqual(FACTS_TIMEOUT, 2)
+        self.assertLess(FACTS_TIMEOUT, 8)
+
+    def test_a_failed_disk_is_not_slow(self):
+        with mock.patch("os.statvfs", side_effect=OSError("gone")):
+            data = dispatch({})["data"]
+        self.assertIsNone(data["disk"])
+        self.assertNotIn("slow", data)
+
+    def test_folder_reading_refuses_an_unsafe_work_folder(self):
+        work = os.path.join(self.scratch, "modc-scratch")
+        os.symlink(self.home, work)
+        self.assertFalse(dispatch({"vms": True}, {"folder": self.scratch})["ok"])
+        os.unlink(work)
+        os.mkdir(work, 0o700)
+        self.assertEqual(dispatch({"vms": True}, {"folder": self.scratch})["data"], {"disk": self.reading(500, "/dev/scratch")})
 
     def test_metrics_disks_carry_free(self):
         self.assertEqual(agent.disks()[0], {"mount": "/", "total": 1000, "used": 400, "free": 500})

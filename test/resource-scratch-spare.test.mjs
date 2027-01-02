@@ -166,7 +166,7 @@ async function createEnv(t, {channel = fakeChannel(), on = {}, local = false, ru
 		return JSON.parse(await readFile(join(dataDir, 'machines', 'machines.json'), 'utf8')).machines.find((m) => m.id === id)
 	}
 	const left = async () => [...channel.files.keys(), ...await readdir(join(scratch, 'modc-scratch')).catch(() => [])]
-	return {channel, connector, body, create, left}
+	return {channel, connector, body, create, left, g}
 }
 
 test('a remote create through scratch adopts the staged disk', async (t) => {
@@ -785,4 +785,20 @@ test('a folder that fails to flush stops the exchange unless flushing is unsuppo
 		})
 		assertSameBytes(env.now(), env.after)
 	}
+})
+
+test('every scratch step a manager offers names its kind of guest', async (t) => {
+	const guests = (steps) => [...new Set(steps.filter((one) => one.machineId === 'scratch').map((one) => one.guest))]
+	const vm = await moveEnv(t)
+	assert.deepEqual(guests((await vm.machines.movePlan(vm.input())).scratchSteps), ['vms'])
+	await vm.move(DEST)
+	assert.deepEqual(guests(vm.g.held[0].scratchProposal.steps), ['vms'])
+	const ct = await containerEnv(t, {onServer: true})
+	assert.deepEqual(guests((await ct.containers.movePlan(ct.input)).scratchSteps), ['containers'])
+	const swap = await exchangeEnv(t)
+	await swap.exchange()
+	assert.deepEqual(guests(swap.held[0].steps), ['vms'])
+	const made = await createEnv(t)
+	await made.create()
+	assert.deepEqual(guests(made.g.held[0].scratchProposal.steps), ['vms'])
 })

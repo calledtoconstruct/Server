@@ -3,7 +3,7 @@ import {isAbsolute, join} from 'node:path'
 import {createBuffers} from './buffers.mjs'
 import {CLAIM_ROLES} from './claims.mjs'
 import {createScratch} from './scratch.mjs'
-import {mountedNasSpace, removeStaleSmbAuth, runScratchSmb, unmountNasScratch} from './scratch-files.mjs'
+import {mountedNasSpace, removeStaleSmbAuth, runScratchSmb, scratchGuestFor, serverScratchFolder, unmountNasScratch} from './scratch-files.mjs'
 import {createCommit} from './commit.mjs'
 import {evaluate, stepsOf} from './evaluate.mjs'
 import {createFacts, readLocalFacts} from './facts.mjs'
@@ -13,11 +13,19 @@ import {recoverLedger} from './recover.mjs'
 import {createRequests} from './requests.mjs'
 import {RpcError} from '../rpc.mjs'
 
-const FACTS_TIMEOUT = 5000
+const FACTS_TIMEOUT = 8000
+const LAST_GOOD_MS = 10 * 60_000
 const METRICS_WAIT = 5000
 const MAX_LOCATIONS = 16
 const MAX_PATH = 4096
 const UNKNOWN_ACTION = /unknown action|doesn[’']t know|doesn[’']t allow managing/i
+const TIMED_OUT = /didn[’']t answer in time|timed out/i
+const NOT_A_REFUSAL = /doesn[’']t allow|is offline|went offline|reconnected|was removed|Permissions updated/i
+const SLOW = {slow: true, unread: true}
+
+const messageOf = (error) => String(error?.message ?? error)
+const timedOut = (error) => error?.name === 'TimeoutError' || error?.code === 'ETIMEDOUT' || TIMED_OUT.test(messageOf(error))
+const slowOf = (answer) => (Array.isArray(answer?.slow) ? answer.slow : [])
 
 function diskFromMetrics(id, metrics) {
 	const disks = Array.isArray(metrics?.disks) ? metrics.disks : []
@@ -87,9 +95,12 @@ function scopeOf(steps, held) {
 	return scope
 }
 
-export async function createResourceService({dataDir, home, listAgents, callAgent = null, sessionMetrics = null, unmountNas = () => unmountNasScratch(), runSmb, nasMount = {}, readMounts, reconnectWaitMs}) {
+const guestsOf = (steps) => steps.filter((step) => step?.machineId === 'scratch' && (step.guest === 'vms' || step.guest === 'containers')).map((step) => step.guest)
+
+export async function createResourceService({dataDir, home, listAgents, callAgent = null, sessionMetrics = null, unmountNas = () => unmountNasScratch(), runSmb, nasMount = {}, readMounts, reconnectWaitMs, lastGoodMs = LAST_GOOD_MS, slowRetryMs, slowWaitMs}) {
 	const buffers = createBuffers({file: join(dataDir, 'resource-buffers.json')})
-	const scratch = createScratch({file: join(dataDir, 'resource-scratch.json'), secretsFile: join(dataDir, 'resource-scratch-secret.json'), unmountNas})
+	const scratch = createScratch({file: join(dataDir, 'resource-scratch.json'), secretsFile: join(dataDir, 'resource-scratch-secret.json'), unmountNas, checkJoined})
+	const lastGood = new Map()
 	const ledger = createLedger({file: join(dataDir, 'resource-ledger.json')})
 	await buffers.load()
 	await scratch.load()
@@ -110,6 +121,17 @@ export async function createResourceService({dataDir, home, listAgents, callAgen
 		return answer && typeof answer === 'object' && 'disk' in answer ? answer : null
 	}
 
+	function remember(key, value) {
+		if (value) lastGood.set(key, {value, at: Date.now()})
+		else lastGood.delete(key)
+		return value
+	}
+
+	function recall(key) {
+		const kept = lastGood.get(key)
+		return kept && Date.now() - kept.at < lastGoodMs ? kept.value : null
+	}
+
 	async function metricsOf(agent) {
 		return sessionMetrics ? sessionMetrics(agent.id, METRICS_WAIT) : agent.metrics ?? {}
 	}
@@ -117,32 +139,85 @@ export async function createResourceService({dataDir, home, listAgents, callAgen
 	async function readJoined(id, locations = []) {
 		const agent = (await agentsNow()).find((row) => row.id === id)
 		if (!agent?.online) return null
-		const fresh = await freshFacts(id)
-		let disk, memory, roles = {}
+		let fresh, late = false
+		try {
+			fresh = await freshFacts(id)
+		} catch (error) {
+			if (!timedOut(error)) throw error
+			late = true
+		}
+		let disk, memory, roles = {}, slow = late
 		if (fresh) {
-			disk = freshDisk(id, fresh.disk)
-			memory = sizes(fresh.memory)
-			if (fresh.roles && typeof fresh.roles === 'object') roles = fresh.roles
+			const waiting = slowOf(fresh)
+			slow = waiting.length > 0
+			disk = waiting.includes('disk') ? recall(`${id}\0disk`) : remember(`${id}\0disk`, freshDisk(id, fresh.disk))
+			if (!disk && waiting.includes('disk')) disk = diskFromMetrics(id, await metricsOf(agent))
+			memory = remember(`${id}\0memory`, sizes(fresh.memory))
+			const given = fresh.roles && typeof fresh.roles === 'object' ? fresh.roles : {}
+			for (const role of CLAIM_ROLES) {
+				const key = `${id}\0${role}`
+				if (waiting.includes(role)) roles[role] = recall(key)
+				else if (Object.hasOwn(given, role)) roles[role] = remember(key, freshDisk(id, given[role]))
+				else remember(key, null)
+			}
 		} else {
-			const metrics = await metricsOf(agent)
-			if (!metrics) return null
-			disk = diskFromMetrics(id, metrics)
-			memory = memoryFromMetrics(metrics)
+			disk = late ? recall(`${id}\0disk`) : null
+			if (disk) {
+				memory = recall(`${id}\0memory`)
+				for (const role of CLAIM_ROLES) {
+					const kept = recall(`${id}\0${role}`)
+					if (kept) roles[role] = kept
+				}
+			} else {
+				const metrics = await metricsOf(agent)
+				if (!metrics) return late ? SLOW : null
+				disk = diskFromMetrics(id, metrics)
+				memory = memoryFromMetrics(metrics)
+			}
 		}
 		const pools = {}
 		for (const role of locations) {
-			if (CLAIM_ROLES.includes(role)) pools[role] = Object.hasOwn(roles, role) ? freshDisk(id, roles[role]) : disk
+			if (CLAIM_ROLES.includes(role)) pools[role] = Object.hasOwn(roles, role) ? roles[role] : disk
 		}
-		return {disk, memory, pools}
+		return {disk, memory, pools, ...(slow ? {slow: true} : {})}
 	}
 
-	async function readJoinedScratch(place) {
+	async function checkJoined(place) {
+		if (!callAgent) return
+		const agent = (await agentsNow()).find((row) => row.id === place.computerId)
+		if (!agent?.online) return
+		let guest
+		try {
+			guest = scratchGuestFor(place, agent)
+		} catch {
+			return
+		}
+		try {
+			await freshFacts(agent.id, {folder: place.path, guest})
+		} catch (error) {
+			if (timedOut(error) || NOT_A_REFUSAL.test(messageOf(error))) return
+			throw new RpcError('BAD_REQUEST', messageOf(error))
+		}
+	}
+
+	async function readJoinedScratch(place, guests) {
 		const agent = (await agentsNow()).find((row) => row.id === place.computerId)
 		if (!agent?.online) return null
-		const fresh = await freshFacts(agent.id, {folder: place.path})
-		if (fresh) return freshDisk(agent.id, fresh.disk)
+		const guest = scratchGuestFor(place, agent, guests)
+		const key = `${agent.id}\0folder\0${place.path}`
+		const earlier = () => ({disk: recall(key), slow: true})
+		let fresh
+		try {
+			fresh = await freshFacts(agent.id, {folder: place.path, guest})
+		} catch (error) {
+			if (timedOut(error)) return earlier()
+			remember(key, null)
+			throw error
+		}
+		if (slowOf(fresh).length) return earlier()
+		if (fresh) return {disk: remember(key, freshDisk(agent.id, fresh.disk))}
 		const metrics = await metricsOf(agent)
-		return metrics ? diskFromMetrics(agent.id, metrics) : null
+		return {disk: metrics ? diskFromMetrics(agent.id, metrics) : null}
 	}
 
 	async function readNas(place) {
@@ -162,11 +237,14 @@ export async function createResourceService({dataDir, home, listAgents, callAgen
 		readLocal: (locations) => readHere(dataDir || home, locations),
 		listJoined: async () => (await agentsNow()).filter((agent) => agent.online).map((agent) => agent.id),
 		readJoined,
-		readScratch: async () => {
+		readScratch: async (guests = []) => {
 			const place = scratch.get()
 			let disk = null
-			if (place.kind === 'server') disk = (await readHere(place.path))?.disk
-			else if (place.kind === 'joined') disk = await readJoinedScratch(place)
+			if (place.kind === 'joined') {
+				const read = await readJoinedScratch(place, guests)
+				return read?.disk || read?.slow ? {...read, memory: null} : null
+			}
+			if (place.kind === 'server') disk = (await readHere(await serverScratchFolder(place.path)))?.disk
 			else if (place.kind === 'nas') disk = await readNas(place)
 			return disk ? {disk, memory: null} : null
 		},
@@ -186,6 +264,7 @@ export async function createResourceService({dataDir, home, listAgents, callAgen
 
 	facts.scanFor = async (steps, held, scanned = new Map()) => {
 		const scope = scopeOf(steps, held)
+		if (scope.has('scratch')) scope.set('scratch', new Set(guestsOf(steps)))
 		const agents = new Map((await agentsNow()).map((agent) => [agent.id, agent]))
 		const known = facts.snapshot().machines
 		for (const id of Object.keys(known)) {
@@ -219,7 +298,7 @@ export async function createResourceService({dataDir, home, listAgents, callAgen
 		return {revision: snap.revision, machines: {...snap.machines, ...view}}
 	}
 	await recoverLedger({ledger, lookup: async () => ({found: false})})
-	const requests = createRequests({ledger, facts, scratch, reconnectWaitMs})
+	const requests = createRequests({ledger, facts, scratch, reconnectWaitMs, slowRetryMs, slowWaitMs})
 	await requests.restore()
 	for (const job of ledger.unfinished().jobs) {
 		if (requests.has(job.id)) continue

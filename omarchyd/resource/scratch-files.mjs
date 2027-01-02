@@ -167,11 +167,14 @@ async function scratchSubfolder(folder, {owned = false} = {}) {
 	await mkdir(dir, {mode: 0o700}).catch((error) => {
 		if (error?.code !== 'EEXIST') throw error
 	})
-	const st = await lstat(dir)
+	checkScratchSubfolder(await lstat(dir), owned)
+	return dir
+}
+
+function checkScratchSubfolder(st, owned) {
 	if (st.isSymbolicLink()) throw new RpcError('PRECONDITION_FAILED', `Scratch can’t use a link for its ${SCRATCH_SUBFOLDER} folder.`)
 	if (!st.isDirectory()) throw new RpcError('PRECONDITION_FAILED', `${SCRATCH_SUBFOLDER} in the scratch place isn’t a folder.`)
 	if (owned && process.geteuid && st.uid !== process.geteuid()) throw new RpcError('PRECONDITION_FAILED', `${SCRATCH_SUBFOLDER} in the scratch place belongs to another user.`)
-	return dir
 }
 
 const messageOf = (error) => String(error?.message ?? error)
@@ -540,16 +543,39 @@ export function downloadSize(res) {
 	return streamable(size) ? size : null
 }
 
+const switchedOff = (agent, ability) => agent.allowed?.[ability] === false || agent.on?.[ability] === false
+
+function checkScratchSwitches(agent, guest) {
+	for (const ability of ['manage', guest]) {
+		if (switchedOff(agent, ability)) {
+			throw new RpcError('FORBIDDEN', `${SWITCH_NAMES[ability]} isn’t switched on for ${agent.name || 'that computer'}`)
+		}
+	}
+}
+
 async function requireScratchSwitches(connector, id, guest) {
 	if (typeof connector?.list !== 'function') return
 	const listed = await Promise.resolve().then(() => connector.list()).catch(() => [])
 	const agent = (Array.isArray(listed) ? listed : []).find((row) => row?.id === id)
-	if (!agent) return
-	for (const ability of ['manage', guest]) {
-		if (agent.allowed?.[ability] === false || agent.on?.[ability] === false) {
-			throw new RpcError('FORBIDDEN', `${SWITCH_NAMES[ability]} isn’t switched on for ${agent.name || 'that computer'}`)
-		}
-	}
+	if (agent) checkScratchSwitches(agent, guest)
+}
+
+export function scratchGuestFor(place, agent, guests = []) {
+	checkScratchPath(place.path, {joined: true, code: 'PRECONDITION_FAILED'})
+	const wanted = [...guests].filter((guest) => GUESTS.has(guest))
+	if (!wanted.length) wanted.push([...GUESTS].find((guest) => !switchedOff(agent, guest)) ?? 'vms')
+	for (const guest of wanted) checkScratchSwitches(agent, guest)
+	return wanted[0]
+}
+
+export async function serverScratchFolder(path) {
+	const real = await checkServerScratchPath(path, {code: 'PRECONDITION_FAILED'})
+	const st = await lstat(join(real, SCRATCH_SUBFOLDER)).catch((error) => {
+		if (error?.code === 'ENOENT') return null
+		throw error
+	})
+	if (st) checkScratchSubfolder(st, true)
+	return real
 }
 
 function joinedScratch({place, connector, guest}) {

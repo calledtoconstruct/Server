@@ -124,7 +124,7 @@ test('without a connector call metrics are used and free is preferred', async (t
 test('a connector that fails to answer leaves facts suspect', async (t) => {
 	let fail = false
 	const s = await service(t, {answer: () => {
-		if (fail) throw new Error('That computer didn’t answer in time')
+		if (fail) throw new Error('The computer went offline')
 		return fresh()
 	}})
 	await s.resource.evaluate(step(HOST, disk(1)))
@@ -240,11 +240,13 @@ test('scratch on a joined computer is read from its folder', async (t) => {
 })
 
 test('a refused scratch folder on a joined computer is missing', async (t) => {
+	let gone = false
 	const s = await service(t, {answer: (_id, args) => {
-		if (args.folder) throw new Error('That scratch folder isn’t there.')
+		if (args.folder && gone) throw new Error('That scratch folder isn’t there.')
 		return fresh()
 	}})
 	await s.resource.scratch.set({kind: 'joined', computerId: HOST, path: '/srv/scratch'})
+	gone = true
 	await s.resource.facts.scanAll()
 	assert.equal(s.row('scratch').state, 'missing')
 })
@@ -292,6 +294,7 @@ test('each check scans only the machines it needs, once', async (t) => {
 test('a hold that turns to scratch scans each machine once', async (t) => {
 	const s = await service(t)
 	await s.resource.scratch.set({kind: 'joined', computerId: THIRD, path: '/srv/scratch'})
+	s.asked()
 	const move = {guestBytes: 600, sourceId: HOST, destId: OTHER, sourceAt: 'vms', destAt: 'apps'}
 	const id = await s.gate.hold({...moveClaims(move), scratchProposal: moveWorkClaims({...move, scratch: {kind: 'joined'}, needed: true})})
 	assert.equal(s.gate.usesScratch(id), true)
