@@ -25,6 +25,7 @@ import {createFileTransfer} from './file-transfer.mjs'
 import {installTargetId} from './install-target.mjs'
 import {fileUrl, localGitDir} from './local-source.mjs'
 import {createMachines} from './machines.mjs'
+import {incusStorageDir} from './resource/facts.mjs'
 import {createResourceService} from './resource/service.mjs'
 import {createMoveSequence} from './resource/move-sequence.mjs'
 import {createLinkSpeeds} from './link-speeds.mjs'
@@ -146,6 +147,7 @@ export async function startOmarchyd({port = 2021, host = '127.0.0.1', dataDir, t
 		localGuestKeep: () => backupsApi?.localGuestKeep?.() ?? null,
 		guestCopyWhole: (input) => backupsApi?.guestCopyWhole?.(input) ?? false,
 	}
+	const ownAgents = typeof containerOptions.connector?.list !== 'function' && typeof machineOptions.connector?.list !== 'function'
 	const resource = await createResourceService({
 		dataDir,
 		home,
@@ -154,6 +156,10 @@ export async function startOmarchyd({port = 2021, host = '127.0.0.1', dataDir, t
 			if (typeof machineOptions.connector?.list === 'function') return machineOptions.connector.list()
 			return connector?.procedures?.['swarm.list']?.run?.() ?? []
 		},
+		...(ownAgents ? {
+			callAgent: (id, name, args, timeout) => connector.call(id, name, args, timeout),
+			sessionMetrics: (id, waitMs) => connector.sessionMetrics(id, waitMs),
+		} : {}),
 	})
 	const onSystemDrive = (placeId) => placeId === undefined || placeId === null || placeId === '' || placeId === SYSTEM_PLACE
 	// Where a machine's disk can go: this server's drive or a mounted pool. Storage is made below.
@@ -183,14 +189,13 @@ export async function startOmarchyd({port = 2021, host = '127.0.0.1', dataDir, t
 		resourceGate: resource.gate,
 		resourceScratch: () => resource.scratch.get(),
 		resourceScratchSecret: () => resource.scratch.secret(),
-		resourceFacts: () => resource.facts.snapshot(),
 		pace,
 	})
 	const containers = createContainers({
 		resourceGate: resource.gate,
 		resourceScratch: () => resource.scratch.get(),
 		resourceScratchSecret: () => resource.scratch.secret(),
-		resourceFacts: () => resource.facts.snapshot(),
+		storageDir: () => incusStorageDir(),
 		reservedPorts: [port, webPort],
 		backupsDir: join(dataDir, 'container-backups'),
 		dataDir,

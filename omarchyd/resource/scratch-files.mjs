@@ -1,7 +1,7 @@
 import {execFile, spawn} from 'node:child_process'
 import {randomBytes} from 'node:crypto'
 import {createReadStream, createWriteStream} from 'node:fs'
-import {lstat, mkdir, open, readdir, readFile, realpath, rename, rm} from 'node:fs/promises'
+import {lstat, mkdir, open, readdir, readFile, realpath, rename, rm, statfs} from 'node:fs/promises'
 import {basename, join} from 'node:path'
 import {promisify} from 'node:util'
 
@@ -103,6 +103,24 @@ export async function mountNasScratch({place, password, run, mountpoint = NAS_SC
 	}
 	if (current !== source) throw cannot()
 	return safeScratchDir(mountpoint, folder)
+}
+
+export async function mountedNasSpace({place, mountpoint = NAS_SCRATCH_MOUNT, mountedSource = readMountedSource, timeout = 5000}) {
+	let timer
+	try {
+		const {host, share} = cleanMountNas(place)
+		if (await mountedSource(mountpoint) !== `//${host}/${share}`) return null
+		const late = new Promise((resolve) => {
+			timer = setTimeout(resolve, timeout, null)
+		})
+		const fs = await Promise.race([statfs(mountpoint), late])
+		if (!fs || !(fs.blocks > 0)) return null
+		return {capacity: fs.blocks * fs.bsize, free: fs.bavail * fs.bsize}
+	} catch {
+		return null
+	} finally {
+		clearTimeout(timer)
+	}
 }
 
 export async function unmountNasScratch({run, mountpoint = NAS_SCRATCH_MOUNT, mountedSource = readMountedSource} = {}) {

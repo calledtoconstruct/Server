@@ -1,5 +1,5 @@
 import {RpcError} from '../rpc.mjs'
-import {holdsQueue, queueReason} from './evaluate.mjs'
+import {holdsQueue, queueReason, sharesScratchPool, stepsOf} from './evaluate.mjs'
 
 function operationOf(proposal) {
 	const steps = proposal?.steps ?? [proposal]
@@ -22,10 +22,15 @@ export function createGate({facts, ledger, commit, evaluateOnly, requests = null
 		}
 	}
 
-	async function scanProposal(input) {
+	async function scanProposal(input, check = {}) {
 		const proposal = proposalOf(input)
-		const ids = [...new Set((proposal.steps ?? [proposal]).map((step) => step.machineId || input.machineId || 'server'))]
-		for (const id of ids) await facts.scan(id)
+		check.scanned ??= new Map()
+		if (facts.scanFor) check.snap = await facts.scanFor(stepsOf(proposal), check.ledgerSnap ?? ledger.unfinished(), check.scanned)
+		else {
+			const ids = [...new Set((proposal.steps ?? [proposal]).map((step) => step.machineId || input.machineId || 'server'))]
+			for (const id of ids) await facts.scan(id)
+			check.snap = facts.snapshot?.()
+		}
 		return proposal
 	}
 
@@ -33,19 +38,41 @@ export function createGate({facts, ledger, commit, evaluateOnly, requests = null
 		return (proposal?.steps ?? [proposal]).some((step) => step?.machineId === 'scratch')
 	}
 
+	async function scratchSharesPool(input) {
+		const check = {}
+		const proposal = await scanProposal(input, check)
+		return sharesScratchPool(check.snap, proposal)
+	}
+
+	function shortClaim(proposal, verdict, judge) {
+		const hit = /step (\d+)\b.*: (\S+) is short$/.exec(verdict.reasons?.[0] ?? '')
+		const steps = stepsOf(proposal)
+		const index = hit ? Number(hit[1]) - 1 : -1
+		const step = steps[index]
+		if (!step) return null
+		const claims = step.claims ?? []
+		const end = claims.findIndex((_, i) => judge({steps: [...steps.slice(0, index), {...step, claims: claims.slice(0, i + 1)}]}).verdict === 'reject')
+		return end < 0 ? null : {step, claim: claims[end]}
+	}
+
 	async function choose(input, ledgerSnap) {
+		const check = {ledgerSnap}
+		const judge = (proposal) => evaluateOnly(proposal, ledgerSnap, check.snap)
 		const plainInput = {...input}
 		delete plainInput.scratchProposal
-		const plain = await scanProposal(plainInput)
+		const plain = await scanProposal(plainInput, check)
+		const first = judge(plain)
 		if (!input?.scratchProposal) {
-			return {proposal: plain, verdict: evaluateOnly(plain, ledgerSnap), useScratch: proposalUsesScratch(plain)}
+			return {proposal: plain, verdict: first, useScratch: proposalUsesScratch(plain), snap: check.snap}
 		}
-		const first = evaluateOnly(plain, ledgerSnap)
-		if (first.verdict !== 'reject') return {proposal: plain, verdict: first, useScratch: false}
-		const scratch = await scanProposal(input.scratchProposal)
-		const second = evaluateOnly(scratch, ledgerSnap)
-		if (second.verdict !== 'reject') return {proposal: scratch, verdict: second, useScratch: true}
-		return {proposal: plain, verdict: first, useScratch: false}
+		const refused = {proposal: plain, verdict: first, useScratch: false, snap: check.snap}
+		if (first.verdict !== 'reject') return refused
+		const short = shortClaim(plain, first, judge)
+		const scratch = await scanProposal(input.scratchProposal, check)
+		if (sharesScratchPool(check.snap, plain, short)) return refused
+		const second = judge(scratch)
+		if (second.verdict !== 'reject') return {proposal: scratch, verdict: second, useScratch: true, snap: check.snap}
+		return refused
 	}
 
 	function usesScratch(jobId) {
@@ -112,8 +139,6 @@ export function createGate({facts, ledger, commit, evaluateOnly, requests = null
 
 	async function holdNow(input) {
 		const request = requests?.current()
-		const chosen = await choose(input)
-		const proposal = chosen.proposal
 		let turn = null
 		const onQueue = (jobId) => {
 			turn = new Promise((resolve, reject) => {
@@ -121,7 +146,13 @@ export function createGate({facts, ledger, commit, evaluateOnly, requests = null
 			})
 			turn.catch(() => {})
 		}
-		const result = await commit(proposal, request ? requests.queueing(request) : {onQueue})
+		const options = () => (request ? requests.queueing(request) : {onQueue})
+		const result = facts.scanFor && commit.now
+			? await commit.locked(async () => {
+				const {proposal, snap} = await choose(input)
+				return commit.now(proposal, {...options(), scanned: snap})
+			})
+			: await commit((await choose(input)).proposal, options())
 		if (result.verdict === 'reject') throw new RpcError('PRECONDITION_FAILED', result.reasons.join(' '))
 		if (result.verdict === 'queue') {
 			if (request) throw requests.queued(result)
@@ -180,9 +211,13 @@ export function createGate({facts, ledger, commit, evaluateOnly, requests = null
 			if (!next) return
 			const resumable = requests?.has(next.id) === true
 			if (resumable && !requests.serving()) return
-			await facts.scanAll()
-			if (resumable && requests.defers(next)) return
-			const verdict = evaluateOnly({steps: next.steps}, advanceLedger())
+			let snap
+			if (facts.scanFor) {
+				const hosts = resumable ? (requests.hosts?.(next.id) ?? []).map((machineId) => ({machineId})) : []
+				snap = await facts.scanFor([...(next.steps ?? []), ...hosts], advanceLedger())
+			} else await facts.scanAll()
+			if (resumable && requests.defers(next, snap)) return
+			const verdict = evaluateOnly({steps: next.steps}, advanceLedger(), snap)
 			const waiter = waiters.get(next.id)
 			if (resumable && verdict.verdict !== 'approve') {
 				requests.forget(next.id)
@@ -190,7 +225,7 @@ export function createGate({facts, ledger, commit, evaluateOnly, requests = null
 				continue
 			}
 			if (resumable) {
-				await ledger.markRunning(next.id)
+				await ledger.markRunning(next.id, {facts: snap ?? facts.snapshot?.()})
 				requests.start(next.id)
 				return
 			}
@@ -206,12 +241,12 @@ export function createGate({facts, ledger, commit, evaluateOnly, requests = null
 				await ledger.release(next.id)
 				continue
 			}
-			await ledger.markRunning(next.id)
+			await ledger.markRunning(next.id, {facts: snap ?? facts.snapshot?.()})
 			waiters.delete(next.id)
 			waiter.resolve()
 			return
 		}
 	}
 
-	return {preview, hold, finish, unresolve, release, drain, usesScratch, adoptable, repeated}
+	return {preview, hold, finish, unresolve, release, drain, usesScratch, adoptable, repeated, scratchSharesPool}
 }

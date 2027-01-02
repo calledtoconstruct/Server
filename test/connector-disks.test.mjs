@@ -16,7 +16,7 @@ m.read = lambda path, default="": mounts if path == "/proc/mounts" else default
 sizes = {"/": 4, "/media/root-ro": 30, "/home": 200, "/var/lib/docker/overlay2/abc/merged": 50}
 def fake_stat(mount):
     gib = sizes.get(mount, 10) * 1024 ** 3
-    return None, {"st": types.SimpleNamespace(f_blocks=gib // 4096, f_frsize=4096, f_bfree=gib // 8192)}
+    return None, {"st": types.SimpleNamespace(f_blocks=gib // 4096, f_frsize=4096, f_bfree=gib // 8192, f_bavail=gib // 8192)}
 m._begin_stat = fake_stat
 print(json.dumps([d["mount"] for d in m.disks()]))`
 	const r = spawnSync('python3', ['-c', code, AGENT, JSON.stringify(mounts)], {encoding: 'utf8'})

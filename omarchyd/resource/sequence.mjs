@@ -13,7 +13,7 @@ export function recordedSequence({moves, steps}) {
 	return {proposal: {steps}, flags, verdict: {verdict: 'approve', reasons: []}}
 }
 
-export async function chooseSequence({moves, scratchDefined, preview}) {
+export async function chooseSequence({moves, scratchDefined, preview, sharesPool = null}) {
 	const flags = moves.map(() => false)
 	const proposalOf = () => ({
 		steps: moves.flatMap((move, index) => (flags[index] ? move.scratchSteps : move.plainSteps) ?? []),
@@ -36,6 +36,7 @@ export async function chooseSequence({moves, scratchDefined, preview}) {
 			moveIndex = i
 		}
 		if (flags[moveIndex] || !moves[moveIndex]?.scratchSteps?.length) break
+		if (await sharesPool?.(moves[moveIndex])) break
 		flags[moveIndex] = true
 		proposal = proposalOf()
 		verdict = await preview(proposal)

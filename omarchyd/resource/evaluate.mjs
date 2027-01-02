@@ -1,6 +1,6 @@
 import {bufferFor} from './buffers.mjs'
 
-function stepsOf(proposal) {
+export function stepsOf(proposal) {
 	if (Array.isArray(proposal?.steps) && proposal.steps.length) return proposal.steps
 	return [proposal ?? {}]
 }
@@ -13,9 +13,41 @@ function machineOf(facts, id) {
 	return facts.machines?.[id] ?? null
 }
 
-function promised(ledger, machineId, resource) {
+const located = (claim) => claim?.resource === 'disk' && claim.at != null && claim.at !== ''
+
+export function readingFor(machine, claim) {
+	if (!located(claim)) return machine?.resources?.[claim?.resource] ?? null
+	const pools = machine?.pools
+	return pools && Object.hasOwn(pools, claim.at) ? pools[claim.at] ?? null : null
+}
+
+function balanceKey(machine, claim) {
+	if (claim.resource !== 'disk') return claim.resource
+	const pool = readingFor(machine, claim)?.pool
+	if (pool) return `disk:${pool}`
+	return located(claim) ? `disk@${claim.at}` : 'disk'
+}
+
+function promiseKey(machine, promise) {
+	return promise.resource === 'disk' && promise.pool ? `disk:${promise.pool}` : balanceKey(machine, promise)
+}
+
+function shift(machine, claim, delta) {
+	const reading = readingFor(machine, claim)
+	if (!reading) return
+	if (claim.resource !== 'disk' || !reading.pool) {
+		reading.free += delta
+		return
+	}
+	for (const other of [machine.resources?.disk, ...Object.values(machine.pools ?? {})]) {
+		if (other?.pool === reading.pool) other.free += delta
+	}
+}
+
+function promised(ledger, machine, machineId, claim) {
+	const key = balanceKey(machine, claim)
 	return (ledger?.promises ?? [])
-		.filter((row) => row.machineId === machineId && row.resource === resource)
+		.filter((row) => row.machineId === machineId && row.resource === claim.resource && promiseKey(machine, row) === key)
 		.reduce((sum, row) => sum + (Number(row.amount) || 0), 0)
 }
 
@@ -40,24 +72,21 @@ function walk(steps, facts, ledger, buffers) {
 		}
 		for (const claim of step.claims ?? []) {
 			const resource = claim.resource
-			const reading = machine.resources?.[resource]
+			const reading = readingFor(machine, claim)
 			if (!reading) {
 				reasons.push(`${label}: ${resource} is missing`)
 				return {ok: false, reasons}
 			}
 			const buffer = bufferAmount(buffers, resource, reading.capacity)
-			const available = Math.max(0, Number(reading.free) - promised(ledger, machineId, resource) - buffer)
+			const available = Math.max(0, Number(reading.free) - promised(ledger, machine, machineId, claim) - buffer)
 			const amount = Number(claim.amount) || 0
 			if (amount > available) {
 				reasons.push(`${label}: ${resource} is short`)
 				return {ok: false, reasons}
 			}
-			reading.free -= amount
+			shift(machine, claim, -amount)
 		}
-		for (const release of step.releases ?? []) {
-			const reading = machine.resources?.[release.resource]
-			if (reading) reading.free += Number(release.amount) || 0
-		}
+		for (const release of step.releases ?? []) shift(machine, release, Number(release.amount) || 0)
 	}
 	return {ok: true, reasons: []}
 }
@@ -92,13 +121,14 @@ function unfinished(ledger) {
 function interfering(steps, facts, ledger, buffers) {
 	const now = walk(steps, cloneFacts(facts), ledger ?? {promises: []}, buffers)
 	if (now.ok) return []
+	const keyOf = (step, row) => `${step.machineId}:${balanceKey(machineOf(facts, step.machineId), row)}`
 	const wanted = new Set()
 	for (const step of steps) {
-		for (const claim of step.claims ?? []) wanted.add(`${step.machineId}:${claim.resource}`)
+		for (const claim of step.claims ?? []) wanted.add(keyOf(step, claim))
 	}
 	const names = []
 	for (const step of unfinished(ledger)) {
-		const touches = [...(step.claims ?? []), ...(step.releases ?? [])].some((row) => wanted.has(`${step.machineId}:${row.resource}`))
+		const touches = [...(step.claims ?? []), ...(step.releases ?? [])].some((row) => wanted.has(keyOf(step, row)))
 		if (touches && step.operation && !names.includes(step.operation)) names.push(step.operation)
 	}
 	return names
@@ -112,14 +142,8 @@ function applyEndState(facts, ledger) {
 		for (const step of steps.slice(start)) {
 			const machine = machineOf(next, step.machineId)
 			if (!machine) continue
-			for (const claim of step.claims ?? []) {
-				const reading = machine.resources?.[claim.resource]
-				if (reading) reading.free -= Number(claim.amount) || 0
-			}
-			for (const release of step.releases ?? []) {
-				const reading = machine.resources?.[release.resource]
-				if (reading) reading.free += Number(release.amount) || 0
-			}
+			for (const claim of step.claims ?? []) shift(machine, claim, -(Number(claim.amount) || 0))
+			for (const release of step.releases ?? []) shift(machine, release, Number(release.amount) || 0)
 		}
 	}
 	return next
@@ -150,4 +174,21 @@ export function evaluate(proposal, facts, ledger, buffers) {
 	const now = walk(steps, cloneFacts(facts), ledger ?? {promises: []}, buffers)
 	if (!now.ok) return {verdict: 'reject', reasons: now.reasons, factsRevision: revision}
 	return {verdict: 'approve', reasons: [], factsRevision: revision}
+}
+
+const diskRows = (steps, pick) => steps.flatMap((step) => (pick(step) ?? []).filter((row) => row?.resource === 'disk').map((row) => ({step, claim: row})))
+
+function relieved(steps, short) {
+	const copied = diskRows(steps.filter((step) => step?.operation === 'guest.move.copy'), (step) => step.claims)
+	if (copied.length) return copied
+	if (short?.claim.resource === 'disk') return [short]
+	const own = steps.filter((step) => step && step.machineId !== 'scratch')
+	const cleared = diskRows(own, (step) => step.releases)
+	return cleared.length ? cleared : diskRows(own, (step) => step.claims)
+}
+
+export function sharesScratchPool(facts, proposal, short = null) {
+	const scratch = facts?.machines?.scratch?.resources?.disk?.pool
+	if (!scratch) return false
+	return relieved(stepsOf(proposal), short).some(({step, claim}) => readingFor(machineOf(facts, step.machineId), claim)?.pool === scratch)
 }

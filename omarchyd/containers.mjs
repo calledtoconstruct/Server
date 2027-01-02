@@ -37,7 +37,7 @@ import {
 	writeConfiguration,
 } from './nixos-config.mjs'
 import {RpcError} from './rpc.mjs'
-import {backupClaims, containerCreateClaims, moveClaims, moveWorkClaims, resizeClaims, restoreClaims, startClaims} from './resource/claims.mjs'
+import {backupClaims, claimAt, containerCreateClaims, moveClaims, moveWorkClaims, resizeClaims, restoreClaims, startClaims} from './resource/claims.mjs'
 import {internalOf, withInternal} from './resource/internal.mjs'
 import {openScratchWork} from './resource/scratch-files.mjs'
 import {handOff, startGate} from './guest-handoff.mjs'
@@ -329,7 +329,7 @@ function defaultLanRun(cmd, args, opts = {}) {
 	return execIncus(cmd, args, opts)
 }
 
-export function createContainers({run = defaultRun, lanRun = defaultLanRun, reservedPorts = [], user = os.userInfo().username, backupsDir = null, files = null, dataDir = null, now = Date.now, connector = null, connectorEnrollTimeoutMs = 10 * 60_000, fetchImpl = fetch, fileRequest = null, allowBackups = null, forgetContainers = null, liveMachineNames = null, pace = null, systemStore = null, resourceGate = null, resourceScratch = null, resourceScratchSecret = null, resourceFacts = null, mountScratchNas = null, exportScratch = null, serverHostname = () => os.hostname()} = {}) {
+export function createContainers({run = defaultRun, lanRun = defaultLanRun, reservedPorts = [], user = os.userInfo().username, backupsDir = null, files = null, dataDir = null, now = Date.now, connector = null, connectorEnrollTimeoutMs = 10 * 60_000, fetchImpl = fetch, fileRequest = null, allowBackups = null, forgetContainers = null, liveMachineNames = null, pace = null, systemStore = null, resourceGate = null, resourceScratch = null, resourceScratchSecret = null, storageDir = null, mountScratchNas = null, exportScratch = null, serverHostname = () => os.hostname()} = {}) {
 	const pending = new Map()
 	const jobs = new Map()
 	const orphanRestoring = new Set()
@@ -1067,7 +1067,7 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 		if (resourceGate && !internalOf(input).resourceResume && hostId !== 'server') {
 			const lib = await images({all: true}).catch(() => [])
 			const hit = lib.flatMap((row) => row.releases ?? []).find((row) => row.alias === image)
-			const built = containerCreateClaims({diskGiB, imageSize: hit?.size ?? 0, cached: image.startsWith('template:') || nixos})
+			const built = containerCreateClaims({diskGiB, imageSize: hit?.size ?? 0, cached: image.startsWith('template:') || nixos, at: await containerAt(hostId)})
 			const memory = {resource: 'memory', amount: (Number(input.memoryMiB) || 1024) * 1024 ** 2}
 			const imageClaim = !(image.startsWith('template:') || nixos) && built.claims?.[0]
 			const proposal = containerCreateProposal({built, memory, hostId, imageClaim})
@@ -1128,7 +1128,7 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 		if (resourceGate) {
 			const lib = await images({all: true})
 			const hit = lib.flatMap((row) => row.releases ?? []).find((row) => row.alias === image)
-			const built = containerCreateClaims({diskGiB, imageSize: hit?.size ?? 0, cached: image.startsWith('template:') || nixos})
+			const built = containerCreateClaims({diskGiB, imageSize: hit?.size ?? 0, cached: image.startsWith('template:') || nixos, at: await containerAt(hostId)})
 			const memory = {resource: 'memory', amount: (Number(input.memoryMiB) || 1024) * 1024 ** 2}
 			const imageClaim = !(image.startsWith('template:') || nixos) && built.claims?.[0]
 			const proposal = containerCreateProposal({built, memory, hostId: 'server', imageClaim})
@@ -1475,7 +1475,7 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 			const have = /^([0-9.]+)/.exec(String(row?.disk ?? ''))
 			const currentGb = have ? Number(have[1]) : 0
 			if (Number(input.diskGiB) > currentGb) {
-				const job = await resourceGate.hold({operation: 'container.resize', machineId: hostId, ...resizeClaims({currentGb, nextGb: Number(input.diskGiB)})})
+				const job = await resourceGate.hold({operation: 'container.resize', machineId: hostId, ...resizeClaims({currentGb, nextGb: Number(input.diskGiB), at: await containerAt(hostId)})})
 				try {
 					return await setResources(withInternal(input, {resourceResume: true}))
 				} finally {
@@ -1668,15 +1668,24 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 		const plain = {...built, claims: [...(built.claims ?? []), memory]}
 		return {operation: 'container.create', machineId: hostId, ...plain}
 	}
-	function containerMoveProposal({guestBytes, sourceId, destId}) {
-		const plain = moveClaims({guestBytes, sourceId, destId})
-		const place = scratchPlace()
-		const proposal = {operation: 'container.move', machineId: destId, ...plain}
-		if (place) {
-			const pool = resourceFacts?.()?.machines?.[sourceId]?.resources?.disk?.pool || ''
-			const scratchPool = place.pool || resourceFacts?.()?.machines?.scratch?.resources?.disk?.pool || ''
-			proposal.scratchProposal = moveWorkClaims({guestBytes, sourceId, destId, scratch: {...place, pool: scratchPool}, sourcePool: pool, needed: true})
+	async function containerAt(hostId) {
+		if (hostId !== 'server' || !storageDir) return claimAt(hostId, 'containers')
+		try {
+			return claimAt(hostId, 'containers', await storageDir())
+		} catch {
+			return ''
 		}
+	}
+	const containerCopyAt = (hostId) => claimAt(hostId, 'containers', backupsDir)
+	async function containerMoveClaims({guestBytes, sourceId, destId}) {
+		const move = {guestBytes, sourceId, destId, sourceAt: await containerAt(sourceId), destAt: await containerAt(destId), copyAt: containerCopyAt(sourceId)}
+		const place = scratchPlace()
+		return {plain: moveClaims(move), scratch: place ? moveWorkClaims({...move, scratch: place, needed: true}) : null}
+	}
+	async function containerMoveProposal({guestBytes, sourceId, destId}) {
+		const {plain, scratch} = await containerMoveClaims({guestBytes, sourceId, destId})
+		const proposal = {operation: 'container.move', machineId: destId, ...plain}
+		if (scratch) proposal.scratchProposal = scratch
 		return proposal
 	}
 	async function listNamedContainerBackups(hostId, only, ctx) {
@@ -1757,7 +1766,7 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 		if (resourceGate && !internalOf(input).resourceResume) {
 			const row = (await list()).find((c) => c.name === n && (c.hostId || 'server') === hostId)
 			const usedBytes = containerBytes(row) || 1024 ** 3
-			const job = await resourceGate.hold({operation: 'container.backup', machineId: hostId, ...backupClaims({usedBytes, running: String(row?.status ?? '').toLowerCase() === 'running'})})
+			const job = await resourceGate.hold({operation: 'container.backup', machineId: hostId, ...backupClaims({usedBytes, running: String(row?.status ?? '').toLowerCase() === 'running', at: containerCopyAt(hostId)})})
 			try {
 				return await backup(withInternal(input, {resourceResume: true, resourceJob: job}), ctx)
 			} catch (error) {
@@ -1967,7 +1976,7 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 					size = 0
 				}
 			}
-			const job = await resourceGate.hold({operation: 'container.restore', machineId: 'server', ...restoreClaims({backupBytes: size, hostCopy: false})})
+			const job = await resourceGate.hold({operation: 'container.restore', machineId: 'server', ...restoreClaims({backupBytes: size, hostCopy: false, at: await containerAt('server')})})
 			try {
 				const started = await restoreBackup(withInternal(input, {resourceResume: true, resourceJob: job}), ctx)
 				return started
@@ -2957,7 +2966,7 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 			liveCapable,
 		})
 		if (resourceGate && !internalOf(input).resourceSequence) {
-			const verdict = await resourceGate.preview(containerMoveProposal({guestBytes: containerBytes(row), sourceId: source === 'server' ? 'server' : source, destId: dest === 'server' ? 'server' : dest}))
+			const verdict = await resourceGate.preview(await containerMoveProposal({guestBytes: containerBytes(row), sourceId: source === 'server' ? 'server' : source, destId: dest === 'server' ? 'server' : dest}))
 			if (verdict.verdict === 'reject') preview.offline = {ok: false, warnings: [verdict.reasons.join(' ')]}
 		}
 		const cpuFacts = guestCpuFacts(row, record)
@@ -4675,7 +4684,7 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 		if (resourceGate && !internal.resourceResume && !internal.resourceSequence) {
 			await checkedPreview(false)
 			const row = (await list()).find((c) => c.name === n)
-			const job = await resourceGate.hold(containerMoveProposal({guestBytes: containerBytes(row), sourceId: source === 'server' ? 'server' : source, destId: dest === 'server' ? 'server' : dest}))
+			const job = await resourceGate.hold(await containerMoveProposal({guestBytes: containerBytes(row), sourceId: source === 'server' ? 'server' : source, destId: dest === 'server' ? 'server' : dest}))
 			const held = {job, taken: false}
 			try {
 				return await move(withInternal({...input, hostId: source}, {resourceResume: true, resourceJob: job, held}), ctx)
@@ -4971,8 +4980,7 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 			const dest = normalizeHostId(input.toHostId)
 			const row = (await list()).find((c) => c.name === n && (c.hostId || 'server') === source)
 			const guestBytes = containerBytes(row)
-			const plain = moveClaims({guestBytes, sourceId: source === 'server' ? 'server' : source, destId: dest === 'server' ? 'server' : dest})
-			const place = scratchPlace()
+			const {plain, scratch} = await containerMoveClaims({guestBytes, sourceId: source === 'server' ? 'server' : source, destId: dest === 'server' ? 'server' : dest})
 			return {
 				kind: 'container',
 				name: n,
@@ -4980,7 +4988,7 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 				toHostId: dest,
 				mode: input.mode || 'offline',
 				plainSteps: plain.steps ?? [],
-				scratchSteps: place ? (moveWorkClaims({guestBytes, sourceId: source === 'server' ? 'server' : source, destId: dest === 'server' ? 'server' : dest, scratch: place, needed: true}).steps ?? []) : [],
+				scratchSteps: scratch?.steps ?? [],
 			}
 		},
 		procedures: {

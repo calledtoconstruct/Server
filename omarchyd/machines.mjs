@@ -22,7 +22,7 @@ import {createQemuAgent} from './qemu-agent.mjs'
 import {pointerLayoutCommand, pointerSpans} from './pointerLayout.mjs'
 import {remoteGuestAgentRun} from './remote-guest-agent.mjs'
 import {RpcError} from './rpc.mjs'
-import {backupClaims, createWorkClaims, likeKindClaims, moveClaims, moveWorkClaims, resizeClaims, restoreClaims, startClaims, vmCreateClaims} from './resource/claims.mjs'
+import {backupClaims, claimAt, createWorkClaims, likeKindClaims, moveClaims, moveWorkClaims, resizeClaims, restoreClaims, startClaims, vmCreateClaims} from './resource/claims.mjs'
 import {internalOf, withInternal} from './resource/internal.mjs'
 import {copyAcross, deleteScratchFile, openScratchWork} from './resource/scratch-files.mjs'
 import {inspectDiskImage} from './machine-disk-image.mjs'
@@ -239,7 +239,7 @@ export function minDiskGb(kind, img) {
 // The server's boot id: it changes every time the host boots (libvirt's domain ids start again from 1).
 const hostBootId = () => readFile('/proc/sys/kernel/random/boot_id', 'utf8').then((t) => t.trim() || null, () => null)
 
-export function createMachines({dataDir, catalogUrl = CATALOG_URL, fetchImpl = fetch, run = execP, kvmDevice = '/dev/kvm', bundledCatalog = BUNDLED_CATALOG, files = null, arch = hostArch(), statsIntervalMs = 1_000, seriesIntervalMs = 10_000, watchIdleMs = 15_000, catalogTtlMs = CATALOG_TTL, connector, qemuAgent = createQemuAgent, connectorEnrollTimeoutMs = 10 * 60 * 1000, connectorAgentWaitMs = 60 * 60 * 1000, isOwner = () => true, usbReleased = null, taskActor = () => null, forgetGuests = null, pace = null, systemStore = null, resourceGate = null, resourceScratch = null, resourceScratchSecret = null, resourceFacts = null, mountScratchNas = null, shutdownGraceMs = 180_000, shutdownLongGraceMs = 600_000, shutdownPollMs = 2_000, bootId = hostBootId, serverHostname = () => os.hostname(), diskPlaces = null}) {
+export function createMachines({dataDir, catalogUrl = CATALOG_URL, fetchImpl = fetch, run = execP, kvmDevice = '/dev/kvm', bundledCatalog = BUNDLED_CATALOG, files = null, arch = hostArch(), statsIntervalMs = 1_000, seriesIntervalMs = 10_000, watchIdleMs = 15_000, catalogTtlMs = CATALOG_TTL, connector, qemuAgent = createQemuAgent, connectorEnrollTimeoutMs = 10 * 60 * 1000, connectorAgentWaitMs = 60 * 60 * 1000, isOwner = () => true, usbReleased = null, taskActor = () => null, forgetGuests = null, pace = null, systemStore = null, resourceGate = null, resourceScratch = null, resourceScratchSecret = null, mountScratchNas = null, shutdownGraceMs = 180_000, shutdownLongGraceMs = 600_000, shutdownPollMs = 2_000, bootId = hostBootId, serverHostname = () => os.hostname(), diskPlaces = null}) {
 	const base = join(dataDir, 'machines')
 	const imagesDir = join(base, 'images')
 	const vmsDir = join(base, 'vms')
@@ -503,26 +503,31 @@ export function createMachines({dataDir, catalogUrl = CATALOG_URL, fetchImpl = f
 			run,
 		})
 	}
-	function diskPool(machineId) {
-		return resourceFacts?.()?.machines?.[machineId]?.resources?.disk?.pool || ''
+	const vmAt = (machineId, dir = vmsDir) => claimAt(machineId, 'vms', dir)
+	async function diskAt(m, file = m.layout?.disks?.find((d) => d.device === 'disk' && d.file)?.file) {
+		if (hostOf(m) !== 'server' || !file) return vmAt(hostOf(m))
+		const linked = await places().linkedDisks?.(m.id, join(vmsDir, m.id)).catch(() => null)
+		const hit = (linked ?? []).find((d) => d.name === basename(file))
+		return vmAt('server', hit?.guestDir ?? dirname(file))
 	}
-	function scratchWithPool() {
+	function createProposal({img, diskSizeGb, memoryGb, cached, kind, machineId, dir}) {
+		const where = {at: vmAt(machineId, dir), downloadAt: vmAt(machineId, imagesDir)}
+		const plain = resourceScratch ? createWorkClaims({img, diskSizeGb, memoryGb, cached, kind, scratch: {kind: 'none'}, machineId, ...where}) : vmCreateClaims({img, diskSizeGb, memoryGb, cached, kind, ...where})
 		const place = scratchPlace()
-		if (!place) return null
-		return {...place, pool: place.pool || diskPool('scratch')}
-	}
-	function createProposal({img, diskSizeGb, memoryGb, cached, kind, machineId}) {
-		const plain = resourceScratch ? createWorkClaims({img, diskSizeGb, memoryGb, cached, kind, scratch: {kind: 'none'}, machineId}) : vmCreateClaims({img, diskSizeGb, memoryGb, cached, kind})
-		const place = scratchWithPool()
 		const proposal = {operation: 'vm.create', machineId, ...plain}
-		if (place) proposal.scratchProposal = createWorkClaims({img, diskSizeGb, memoryGb, cached, kind, scratch: place, destPool: diskPool(machineId), machineId, needed: true})
+		if (place) proposal.scratchProposal = createWorkClaims({img, diskSizeGb, memoryGb, cached, kind, scratch: place, machineId, needed: true, ...where})
 		return proposal
 	}
-	function moveProposal(m, dest) {
-		const plain = moveClaims({guestBytes: guestBytes(m), sourceId: hostOf(m), destId: dest})
+	async function moveClaimsOf(m, dest) {
+		const sourceId = hostOf(m)
+		const move = {guestBytes: guestBytes(m), sourceId, destId: dest, sourceAt: await diskAt(m), destAt: vmAt(dest), copyAt: vmAt(sourceId, join(base, 'move'))}
 		const place = scratchPlace()
+		return {plain: moveClaims(move), scratch: place ? moveWorkClaims({...move, scratch: place, needed: true, copies: sourceId === 'server' && place.kind === 'joined' ? 2 : 1}) : null}
+	}
+	async function moveProposal(m, dest) {
+		const {plain, scratch} = await moveClaimsOf(m, dest)
 		const proposal = {operation: 'guest.move', machineId: dest, ...plain}
-		if (place) proposal.scratchProposal = moveWorkClaims({guestBytes: guestBytes(m), sourceId: hostOf(m), destId: dest, scratch: scratchWithPool(), sourcePool: diskPool(hostOf(m)), needed: true, copies: hostOf(m) === 'server' && place.kind === 'joined' ? 2 : 1})
+		if (scratch) proposal.scratchProposal = scratch
 		return proposal
 	}
 	function jobUsesScratch(jobId) {
@@ -1761,7 +1766,8 @@ function domainXml(m, kvm, uuid = '') {
 			if (resourceGate) {
 				if (!held) {
 					const cached = img ? await access(imagePath(img)).then(() => true, () => false) : true
-					return createProposal({img, diskSizeGb, memoryGb, cached, kind, machineId: 'server'})
+					const chosen = isSystemPlace(input.placeId) ? null : await resolvePlace(input.placeId).catch(() => null)
+					return createProposal({img, diskSizeGb, memoryGb, cached, kind, machineId: 'server', dir: chosen?.root || vmsDir})
 				}
 				resourceJob = held.job
 				held.taken = true
@@ -3786,7 +3792,7 @@ function domainXml(m, kvm, uuid = '') {
 		if (sizeGb <= current) throw new RpcError('BAD_REQUEST', `Disks can only grow: enter more than ${current} GB`)
 		let resourceJob = null
 		if (resourceGate) {
-			resourceJob = await resourceGate.hold({operation: 'vm.resize', machineId: hostOf(m), ...resizeClaims({currentGb: current, nextGb: sizeGb})})
+			resourceJob = await resourceGate.hold({operation: 'vm.resize', machineId: hostOf(m), ...resizeClaims({currentGb: current, nextGb: sizeGb, at: await diskAt(m, d.file)})})
 		}
 		try {
 			if (remote) {
@@ -4125,7 +4131,7 @@ function domainXml(m, kvm, uuid = '') {
 		const required = running ? need * 2 : need
 		let resourceJob = null
 		if (resourceGate) {
-			resourceJob = await resourceGate.hold({operation: 'vm.backup', machineId: hostOf(m), ...backupClaims({usedBytes: need * 1024 ** 3, running})})
+			resourceJob = await resourceGate.hold({operation: 'vm.backup', machineId: hostOf(m), ...backupClaims({usedBytes: need * 1024 ** 3, running, at: vmAt(hostOf(m))})})
 		} else {
 			const free = await remoteFreeGb(m)
 			if (free != null && free < required + 1) throw new RpcError('PRECONDITION_FAILED', `Not enough free space for the backup (about ${Math.ceil(required)} GB)`)
@@ -5651,7 +5657,7 @@ function domainXml(m, kvm, uuid = '') {
 		const required = running ? need * 2 : need
 		let resourceJob = null
 		if (resourceGate) {
-			resourceJob = await resourceGate.hold({operation: 'vm.backup', machineId: 'server', ...backupClaims({usedBytes: need * 1024 ** 3, running})})
+			resourceJob = await resourceGate.hold({operation: 'vm.backup', machineId: 'server', ...backupClaims({usedBytes: need * 1024 ** 3, running, at: vmAt('server', dir)})})
 		} else {
 			const fs = await statfs(dir)
 			if ((fs.bavail * fs.bsize) / 1024 ** 3 < required + 1) throw new RpcError('PRECONDITION_FAILED', `Not enough free space for the backup (about ${Math.ceil(required)} GB)`)
@@ -6112,7 +6118,7 @@ function domainXml(m, kvm, uuid = '') {
 	}
 	async function restoreProposal(host, backupId, sizedOn = host) {
 		const backupBytes = await backupBytesOf(sizedOn, backupId)
-		return {operation: 'vm.restore', machineId: host === 'server' ? 'server' : host, ...restoreClaims({backupBytes, hostCopy: host !== 'server'})}
+		return {operation: 'vm.restore', machineId: host === 'server' ? 'server' : host, ...restoreClaims({backupBytes, hostCopy: host !== 'server', at: vmAt(host)})}
 	}
 	async function restoreFromHostCopy(host, backupId, input, ctx, held = null) {
 		const resourceJob = held ? held.job : resourceGate ? await resourceGate.hold(await restoreProposal(host, backupId)) : null
@@ -6781,7 +6787,7 @@ function domainXml(m, kvm, uuid = '') {
 			liveCapable,
 		})
 		if (resourceGate && !internalOf(input).resourceSequence) {
-			const verdict = await resourceGate.preview(moveProposal(m, dest))
+			const verdict = await resourceGate.preview(await moveProposal(m, dest))
 			if (verdict.verdict === 'reject') preview.offline = {ok: false, warnings: [verdict.reasons.join(' ')]}
 		}
 		const choice = input?.choice
@@ -7169,7 +7175,7 @@ function domainXml(m, kvm, uuid = '') {
 		const fs = await statfs(dataDir)
 		const free = fs.bavail * fs.bsize
 		const place = scratchPlace()
-		const pools = {server: diskPool('server'), scratch: scratchWithPool()?.pool || ''}
+		const where = resourceGate ? {firstAt: await diskAt(first), secondAt: await diskAt(second), copyAt: vmAt('server', join(base, 'move'))} : {}
 		const claimsWith = (scratch, room) => likeKindClaims({
 			guestBytes: size,
 			firstBytes: firstTotal,
@@ -7178,7 +7184,7 @@ function domainXml(m, kvm, uuid = '') {
 			firstHost: 'server',
 			secondHost: 'server',
 			scratch,
-			pools,
+			...where,
 			free: {server: room},
 		})
 		const kept = held ? held.useScratch : resourceGate?.adoptable?.()?.usesScratch
@@ -7189,6 +7195,9 @@ function domainXml(m, kvm, uuid = '') {
 			if (verdict.verdict === 'reject' && place && !(built.steps ?? []).some((step) => step.machineId === 'scratch')) {
 				built = claimsWith(true, 0)
 				if (built.refused) throw new RpcError('PRECONDITION_FAILED', built.reason)
+			}
+			if ((built.steps ?? []).some((step) => step.machineId === 'scratch') && await resourceGate.scratchSharesPool?.({steps: built.steps})) {
+				throw new RpcError('PRECONDITION_FAILED', 'Scratch is on the same pool as the machine being cleared.')
 			}
 		}
 		if (probing) return built.steps
@@ -7286,7 +7295,7 @@ function domainXml(m, kvm, uuid = '') {
 		if (mode === 'offline' && !preview.offline.ok) throw new RpcError('PRECONDITION_FAILED', preview.offline.warnings[0] || 'That computer can’t take this machine')
 		let resourceJob = internal.resourceJob
 		if (resourceGate && !internal.resourceResume && !internal.resourceSequence) {
-			resourceJob = await resourceGate.hold(moveProposal(m, dest))
+			resourceJob = await resourceGate.hold(await moveProposal(m, dest))
 		}
 		let wasRunning
 		try {
@@ -7744,15 +7753,14 @@ function domainXml(m, kvm, uuid = '') {
 			await ready
 			const m = find(input.id)
 			const dest = String(input.hostId ?? '').trim()
-			const plain = moveClaims({guestBytes: guestBytes(m), sourceId: hostOf(m), destId: dest})
-			const place = scratchPlace()
+			const {plain, scratch} = await moveClaimsOf(m, dest)
 			return {
 				kind: 'machine',
 				id: m.id,
 				hostId: dest,
 				mode: input.mode || 'offline',
 				plainSteps: plain.steps ?? [],
-				scratchSteps: place ? (moveWorkClaims({guestBytes: guestBytes(m), sourceId: hostOf(m), destId: dest, scratch: place, needed: true, copies: hostOf(m) === 'server' && place.kind === 'joined' ? 2 : 1}).steps ?? []) : [],
+				scratchSteps: scratch?.steps ?? [],
 			}
 		},
 		procedures: {

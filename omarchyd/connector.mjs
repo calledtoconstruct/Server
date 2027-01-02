@@ -153,7 +153,7 @@ const BATTERY_STATUS = new Set(['charging', 'discharging', 'full', 'not-charging
 
 export function cleanMetrics(m = {}) {
 	const disks = Array.isArray(m.disks)
-		? m.disks.slice(0, 12).map((d) => ({mount: clip(d?.mount, 200), total: num(d?.total), used: num(d?.used)})).filter((d) => d.total > 0)
+		? m.disks.slice(0, 12).map((d) => ({mount: clip(d?.mount, 200), total: num(d?.total), used: num(d?.used), ...(num(d?.free) !== null && num(d.free) >= 0 ? {free: num(d.free)} : {})})).filter((d) => d.total > 0)
 		: []
 	const gpus = Array.isArray(m.gpus)
 		? m.gpus
@@ -1204,6 +1204,32 @@ export function createConnector({dataDir, tlsDir, connectorDir = fileURLToPath(n
 			l.ws.send(JSON.stringify({op: 'call', id: n, name, args}))
 		})
 	}
+	function sessionMetrics(id, waitMs = 5000) {
+		const l = live.get(id)
+		if (!l) return Promise.resolve(null)
+		if (l.sessionMetrics) return Promise.resolve(l.sessionMetrics)
+		return new Promise((resolve) => {
+			const done = (metrics) => {
+				clearTimeout(timer)
+				clearInterval(again)
+				l.metricsWaiters.delete(done)
+				resolve(metrics)
+			}
+			const ask = () => {
+				if (live.get(id) !== l || l.ws.readyState !== l.ws.OPEN) return done(null)
+				try {
+					l.ws.send(JSON.stringify({op: 'watch', ...(paceBody(find(id)) ?? {})}))
+				} catch {
+					done(null)
+				}
+			}
+			const timer = setTimeout(done, waitMs, null)
+			// A connector whose sampler is cold answers the first watch with an empty reading.
+			const again = setInterval(ask, 500)
+			l.metricsWaiters.add(done)
+			ask()
+		})
+	}
 	async function action(input) {
 		await loaded
 		const a = find(String(input?.id ?? ''))
@@ -1328,7 +1354,7 @@ export function createConnector({dataDir, tlsDir, connectorDir = fileURLToPath(n
 			}
 			a.nicSession = (a.nicSession ?? 0) + 1
 			a.nicTick = now()
-			const l = {ws, metrics: a.metrics ?? null, lastActivity: now(), channels: new Map(), nextCh: 0, calls: new Map(), nextCall: 0, reportedNics: null, helloGen: 0}
+			const l = {ws, metrics: a.metrics ?? null, sessionMetrics: null, metricsWaiters: new Set(), lastActivity: now(), channels: new Map(), nextCh: 0, calls: new Map(), nextCall: 0, reportedNics: null, helloGen: 0}
 			live.set(a.id, l)
 			sendPace(l, a)
 			let ponged = true
@@ -1392,6 +1418,10 @@ export function createConnector({dataDir, tlsDir, connectorDir = fileURLToPath(n
 					} else if (msg.op === 'metrics') {
 						l.metrics = cleanMetrics(msg.metrics)
 						a.metrics = l.metrics
+						if (l.metrics.disks.length || l.metrics.mem.total > 0) {
+							l.sessionMetrics = l.metrics
+							for (const done of [...l.metricsWaiters]) done(l.sessionMetrics)
+						}
 						if (l.reportedNics) tickNics(a, l.reportedNics)
 						recordHistory(a.id, l.metrics)
 					} else if (msg.op === 'file' || msg.op === 'ack' || msg.op === 'ready') {
@@ -2442,6 +2472,7 @@ export function createConnector({dataDir, tlsDir, connectorDir = fileURLToPath(n
 		files: fleetFiles,
 		backup,
 		call,
+		sessionMetrics,
 		terminalTabs,
 		closeTerminalTab,
 		progress: (id) => live.get(id)?.progress ?? null,

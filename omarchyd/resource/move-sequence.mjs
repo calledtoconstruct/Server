@@ -24,6 +24,7 @@ export function createMoveSequence({machines, containers, resource}) {
 			moves: plans,
 			scratchDefined: Boolean(place && place.kind && place.kind !== 'none'),
 			preview: (proposal) => (held ? resource.gate.preview({...proposal, adopt: false}) : resource.gate?.repeated?.() ? resource.gate.preview(proposal) : resource.evaluate(proposal)),
+			sharesPool: async (move) => (await resource.gate?.scratchSharesPool?.({steps: [...(move.plainSteps ?? []), ...move.scratchSteps]})) === true,
 		})
 		return {plans, chosen: held ? {...chosen, proposal: {...chosen.proposal, adopt: false}} : chosen}
 	}

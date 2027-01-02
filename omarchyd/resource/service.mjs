@@ -1,11 +1,11 @@
-import {stat} from 'node:fs/promises'
-import {join} from 'node:path'
+import {isAbsolute, join} from 'node:path'
 
 import {createBuffers} from './buffers.mjs'
+import {CLAIM_ROLES} from './claims.mjs'
 import {createScratch} from './scratch.mjs'
-import {removeStaleSmbAuth, runScratchSmb, unmountNasScratch} from './scratch-files.mjs'
+import {mountedNasSpace, removeStaleSmbAuth, runScratchSmb, unmountNasScratch} from './scratch-files.mjs'
 import {createCommit} from './commit.mjs'
-import {evaluate} from './evaluate.mjs'
+import {evaluate, stepsOf} from './evaluate.mjs'
 import {createFacts, readLocalFacts} from './facts.mjs'
 import {createGate} from './gate.mjs'
 import {createLedger} from './ledger.mjs'
@@ -13,11 +13,18 @@ import {recoverLedger} from './recover.mjs'
 import {createRequests} from './requests.mjs'
 import {RpcError} from '../rpc.mjs'
 
-function diskFromMetrics(metrics) {
+const FACTS_TIMEOUT = 5000
+const METRICS_WAIT = 5000
+const MAX_LOCATIONS = 16
+const MAX_PATH = 4096
+const UNKNOWN_ACTION = /unknown action|doesn[’']t know|doesn[’']t allow managing/i
+
+function diskFromMetrics(id, metrics) {
 	const disks = Array.isArray(metrics?.disks) ? metrics.disks : []
 	const root = disks.find((disk) => disk.mount === '/') ?? disks[0]
 	if (!root || !(root.total > 0)) return null
-	return {capacity: root.total, free: Math.max(0, root.total - (root.used || 0))}
+	const free = Number.isFinite(root.free) ? root.free : root.total - (root.used || 0)
+	return {capacity: root.total, free: Math.max(0, free), pool: `${id}:${root.mount || '/'}`}
 }
 
 function memoryFromMetrics(metrics) {
@@ -27,68 +34,189 @@ function memoryFromMetrics(metrics) {
 	return {capacity: total, free: Math.max(0, total - used)}
 }
 
-export async function createResourceService({dataDir, home, listAgents, unmountNas = () => unmountNasScratch(), runSmb, reconnectWaitMs}) {
+function sizes(value) {
+	const capacity = value?.capacity
+	const free = value?.free
+	if (!Number.isFinite(capacity) || !Number.isFinite(free) || !(capacity > 0)) return null
+	return {capacity, free: Math.min(capacity, Math.max(0, free))}
+}
+
+function freshDisk(id, value) {
+	const disk = sizes(value)
+	if (!disk) return null
+	const pool = typeof value.pool === 'string' && value.pool ? value.pool.slice(0, 300) : '/'
+	return {...disk, pool: `${id}:${pool}`}
+}
+
+function validLocation(machineId, at) {
+	if (typeof at !== 'string' || !at || machineId === 'scratch') return false
+	if (machineId !== 'server') return CLAIM_ROLES.includes(at)
+	return at.length <= MAX_PATH && !at.includes('\0') && isAbsolute(at)
+}
+
+const rowsOf = (step) => [step?.claims, step?.releases].flatMap((rows) => (Array.isArray(rows) ? rows : []))
+
+function checkLocations(proposal) {
+	const seen = new Set()
+	for (const step of stepsOf(proposal)) {
+		for (const row of rowsOf(step)) {
+			if (row?.at === undefined) continue
+			if (row.resource !== 'disk' || !validLocation(step.machineId, row.at)) {
+				throw new RpcError('BAD_REQUEST', 'A disk location must be an absolute path on this server, or vms, containers, or apps on a joined computer.')
+			}
+			seen.add(`${step.machineId}\0${row.at}`)
+			if (seen.size > MAX_LOCATIONS) throw new RpcError('BAD_REQUEST', `One proposal can name up to ${MAX_LOCATIONS} disk locations.`)
+		}
+	}
+	return proposal
+}
+
+function scopeOf(steps, held) {
+	const scope = new Map()
+	const add = (id, row) => {
+		if (typeof id !== 'string' || !id) return
+		if (!scope.has(id)) scope.set(id, new Set())
+		if (row?.resource === 'disk' && validLocation(id, row.at)) scope.get(id).add(row.at)
+	}
+	const ahead = (held?.jobs ?? []).flatMap((job) => (job.steps ?? []).slice(job.state === 'queued' ? 0 : Number(job.stepIndex) || 0))
+	for (const step of [...steps, ...ahead]) {
+		add(step?.machineId)
+		for (const row of rowsOf(step)) add(step.machineId, row)
+	}
+	for (const row of held?.promises ?? []) add(row?.machineId, row)
+	return scope
+}
+
+export async function createResourceService({dataDir, home, listAgents, callAgent = null, sessionMetrics = null, unmountNas = () => unmountNasScratch(), runSmb, nasMount = {}, readMounts, reconnectWaitMs}) {
 	const buffers = createBuffers({file: join(dataDir, 'resource-buffers.json')})
 	const scratch = createScratch({file: join(dataDir, 'resource-scratch.json'), secretsFile: join(dataDir, 'resource-scratch-secret.json'), unmountNas})
 	const ledger = createLedger({file: join(dataDir, 'resource-ledger.json')})
 	await buffers.load()
 	await scratch.load()
 	await removeStaleSmbAuth(dataDir)
+
+	const agentsNow = async () => ((listAgents ? await listAgents() : []) ?? []).filter((agent) => agent?.id)
+	const readHere = (path, locations = []) => readLocalFacts(path, {locations, ...(readMounts ? {readMounts} : {})})
+
+	async function freshFacts(id, args = {}) {
+		if (!callAgent) return null
+		let answer
+		try {
+			answer = await callAgent(id, 'resource-facts', args, FACTS_TIMEOUT)
+		} catch (error) {
+			if (UNKNOWN_ACTION.test(String(error?.message ?? error))) return null
+			throw error
+		}
+		return answer && typeof answer === 'object' && 'disk' in answer ? answer : null
+	}
+
+	async function metricsOf(agent) {
+		return sessionMetrics ? sessionMetrics(agent.id, METRICS_WAIT) : agent.metrics ?? {}
+	}
+
+	async function readJoined(id, locations = []) {
+		const agent = (await agentsNow()).find((row) => row.id === id)
+		if (!agent?.online) return null
+		const fresh = await freshFacts(id)
+		let disk, memory, roles = {}
+		if (fresh) {
+			disk = freshDisk(id, fresh.disk)
+			memory = sizes(fresh.memory)
+			if (fresh.roles && typeof fresh.roles === 'object') roles = fresh.roles
+		} else {
+			const metrics = await metricsOf(agent)
+			if (!metrics) return null
+			disk = diskFromMetrics(id, metrics)
+			memory = memoryFromMetrics(metrics)
+		}
+		const pools = {}
+		for (const role of locations) {
+			if (CLAIM_ROLES.includes(role)) pools[role] = Object.hasOwn(roles, role) ? freshDisk(id, roles[role]) : disk
+		}
+		return {disk, memory, pools}
+	}
+
+	async function readJoinedScratch(place) {
+		const agent = (await agentsNow()).find((row) => row.id === place.computerId)
+		if (!agent?.online) return null
+		const fresh = await freshFacts(agent.id, {folder: place.path})
+		if (fresh) return freshDisk(agent.id, fresh.disk)
+		const metrics = await metricsOf(agent)
+		return metrics ? diskFromMetrics(agent.id, metrics) : null
+	}
+
+	async function readNas(place) {
+		const password = scratch.secret()
+		if (!password || !place.host || !place.share || !place.username) return null
+		const pool = `nas:${place.host}/${place.share}`
+		const mounted = await mountedNasSpace({place, ...nasMount})
+		if (mounted) return {...mounted, pool}
+		const stdout = await runScratchSmb({place, password, dataDir, command: 'ls', run: runSmb, timeout: 15000})
+		const hit = stdout.match(/(\d+)\s+blocks of size (\d+)\.\s+(\d+)\s+blocks available/)
+		if (!hit) return null
+		const size = Number(hit[2])
+		return {capacity: Number(hit[1]) * size, free: Number(hit[3]) * size, pool}
+	}
+
 	const facts = createFacts({
-		readLocal: () => readLocalFacts(dataDir || home),
-		listJoined: async () => {
-			const agents = listAgents ? await listAgents() : []
-			return agents.filter((agent) => agent?.online && agent.id).map((agent) => agent.id)
-		},
-		readJoined: async (id) => {
-			const agents = listAgents ? await listAgents() : []
-			const agent = agents.find((row) => row.id === id)
-			if (!agent?.online) return null
-			return {disk: diskFromMetrics(agent.metrics), memory: memoryFromMetrics(agent.metrics)}
-		},
+		readLocal: (locations) => readHere(dataDir || home, locations),
+		listJoined: async () => (await agentsNow()).filter((agent) => agent.online).map((agent) => agent.id),
+		readJoined,
 		readScratch: async () => {
 			const place = scratch.get()
-			if (place.kind === 'server') {
-				const raw = await readLocalFacts(place.path)
-				if (!raw?.disk) return null
-				const pool = await stat(place.path).then((row) => String(row.dev)).catch(() => '')
-				return {disk: {...raw.disk, pool}, memory: null}
-			}
-			if (place.kind === 'joined') {
-				const agents = listAgents ? await listAgents() : []
-				const agent = agents.find((row) => row.id === place.computerId)
-				const disk = agent?.online ? diskFromMetrics(agent.metrics) : null
-				if (!disk) return null
-				return {disk: {...disk, pool: `joined:${place.computerId}`}, memory: null}
-			}
-			if (place.kind === 'nas') {
-				const password = scratch.secret()
-				if (!password || !place.host || !place.share || !place.username) return null
-				try {
-					const stdout = await runScratchSmb({place, password, dataDir, command: 'du', run: runSmb, timeout: 15000})
-					const hit = stdout.match(/(\d+)\s+blocks of size (\d+)\.\s+(\d+)\s+blocks available/)
-					if (!hit) return null
-					const size = Number(hit[2])
-					return {disk: {capacity: Number(hit[1]) * size, free: Number(hit[3]) * size, pool: `nas:${place.host}/${place.share}`}, memory: null}
-				} catch {
-					return null
-				}
-			}
-			return null
+			let disk = null
+			if (place.kind === 'server') disk = (await readHere(place.path))?.disk
+			else if (place.kind === 'joined') disk = await readJoinedScratch(place)
+			else if (place.kind === 'nas') disk = await readNas(place)
+			return disk ? {disk, memory: null} : null
 		},
 	})
 	const scanAll = facts.scanAll
 	facts.scanAll = async () => {
-		const agents = listAgents ? await listAgents() : []
-		for (const agent of agents) {
-			if (!agent?.id) continue
+		for (const agent of await agentsNow()) {
 			if (agent.online) facts.markJoined(agent.id)
 			else facts.markLeft(agent.id)
 		}
-		const snap = await scanAll()
+		const scope = scopeOf([], ledger.unfinished())
+		await scanAll(Object.fromEntries([...scope].map(([id, at]) => [id, [...at]])))
 		if (scratch.get().kind === 'none') facts.forget('scratch')
 		else await facts.scan('scratch')
 		return facts.snapshot()
+	}
+
+	facts.scanFor = async (steps, held, scanned = new Map()) => {
+		const scope = scopeOf(steps, held)
+		const agents = new Map((await agentsNow()).map((agent) => [agent.id, agent]))
+		const known = facts.snapshot().machines
+		for (const id of Object.keys(known)) {
+			if (id !== 'server' && id !== 'scratch' && !agents.get(id)?.online) facts.markLeft(id)
+		}
+		if (scratch.get().kind === 'none') facts.forget('scratch')
+		const work = []
+		const view = {}
+		for (const [id, at] of scope) {
+			if (id === 'scratch') {
+				if (scratch.get().kind === 'none') continue
+			} else if (id !== 'server') {
+				const agent = agents.get(id)
+				if (!agent) continue
+				if (!agent.online) {
+					facts.markLeft(id)
+					continue
+				}
+			}
+			const before = scanned.get(id)
+			if (before && [...at].every((one) => before.at.has(one))) continue
+			const locations = new Set([...(before?.at ?? []), ...at])
+			if (id !== 'server' && id !== 'scratch') facts.markJoined(id)
+			work.push(facts.scan(id, [...locations]).then((row) => {
+				scanned.set(id, {at: locations, row})
+			}))
+		}
+		await Promise.all(work)
+		for (const [id, {row}] of scanned) view[id] = row
+		const snap = facts.snapshot()
+		return {revision: snap.revision, machines: {...snap.machines, ...view}}
 	}
 	await recoverLedger({ledger, lookup: async () => ({found: false})})
 	const requests = createRequests({ledger, facts, scratch, reconnectWaitMs})
@@ -99,24 +227,21 @@ export async function createResourceService({dataDir, home, listAgents, unmountN
 	}
 	const commit = createCommit({
 		ledger,
-		facts: async () => {
-			await facts.scanAll()
-			return facts.snapshot()
-		},
+		facts: (steps, held) => facts.scanFor(steps, held),
 		buffers: () => buffers.snapshot(),
 	})
 	const gate = createGate({
 		facts,
 		ledger,
 		commit,
-		evaluateOnly: (proposal, ledgerSnap) => evaluate(proposal, facts.snapshot(), ledgerSnap ?? ledger.unfinished(), buffers.snapshot()),
+		evaluateOnly: (proposal, ledgerSnap, snap) => evaluate(proposal, snap ?? facts.snapshot(), ledgerSnap ?? ledger.unfinished(), buffers.snapshot()),
 		requests,
 	})
 	requests.attach(gate)
 
 	async function evaluateProposal(proposal) {
-		await facts.scanAll()
-		return evaluate(proposal, facts.snapshot(), ledger.unfinished(), buffers.snapshot())
+		const snap = await facts.scanFor(stepsOf(proposal), ledger.unfinished())
+		return evaluate(proposal, snap, ledger.unfinished(), buffers.snapshot())
 	}
 
 	function jobView(job) {
@@ -161,8 +286,8 @@ export async function createResourceService({dataDir, home, listAgents, unmountN
 		evaluate: evaluateProposal,
 		commit,
 		procedures: {
-			'resource.evaluate': {kind: 'query', run: (input) => evaluateProposal(input ?? {})},
-			'resource.commit': {kind: 'mutation', run: (input) => commit(input ?? {}, {manual: true})},
+			'resource.evaluate': {kind: 'query', run: (input) => evaluateProposal(checkLocations(input ?? {}))},
+			'resource.commit': {kind: 'mutation', run: (input) => commit(checkLocations(input ?? {}), {manual: true})},
 			'resource.jobs': {kind: 'query', run: listJobs},
 			'resource.release': {kind: 'mutation', run: releaseJob},
 			'resource.facts': {

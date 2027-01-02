@@ -1,6 +1,7 @@
 import {AsyncLocalStorage} from 'node:async_hooks'
 import {isDeepStrictEqual} from 'node:util'
 
+import {readingFor} from './evaluate.mjs'
 import {privateField} from './ledger.mjs'
 
 export const GATED_PROCEDURES = [
@@ -118,17 +119,20 @@ export function createRequests({ledger, facts, scratch, reconnectWaitMs = 60_000
 		restored.delete(id)
 	}
 
-	function connected(job) {
-		const {machines} = facts.snapshot()
+	function hosts(id) {
+		const input = waiting.get(id)?.input ?? {}
+		return [input.hostId, input.toHostId].filter((host) => typeof host === 'string' && /^[0-9a-f]{12}$/.test(host))
+	}
+
+	function connected(job, snap) {
+		const {machines} = snap ?? facts.snapshot()
 		const place = scratch.get()
 		const joined = (id) => (id === 'scratch' ? place.kind === 'joined' : Boolean(id) && id !== 'server')
 		const steps = (job.steps ?? []).filter((step) => joined(step?.machineId))
-		const input = waiting.get(job.id)?.input ?? {}
-		const named = [input.hostId, input.toHostId].filter((id) => typeof id === 'string' && /^[0-9a-f]{12}$/.test(id))
 		return steps.every((step) => {
 			const row = machines[step.machineId]
-			return row?.state === 'current' && (step.claims ?? []).every((claim) => row.resources?.[claim.resource])
-		}) && named.every((id) => machines[id]?.state === 'current')
+			return row?.state === 'current' && (step.claims ?? []).every((claim) => readingFor(row, claim))
+		}) && hosts(job.id).every((id) => machines[id]?.state === 'current')
 	}
 
 	function drainSoon() {
@@ -137,11 +141,11 @@ export function createRequests({ledger, facts, scratch, reconnectWaitMs = 60_000
 
 	const serving = () => Boolean(outside) && !closed
 
-	function defers(job) {
+	function defers(job, snap) {
 		if (!serving()) return true
 		if (!restored.has(job.id)) return false
 		const left = deadline - Date.now()
-		if (left <= 0 || connected(job)) return false
+		if (left <= 0 || connected(job, snap)) return false
 		if (!timer) {
 			timer = setTimeout(() => {
 				timer = null
@@ -232,6 +236,7 @@ export function createRequests({ledger, facts, scratch, reconnectWaitMs = 60_000
 		queueing,
 		queued,
 		has: (id) => waiting.has(id),
+		hosts,
 		serving,
 		forget,
 		defers,

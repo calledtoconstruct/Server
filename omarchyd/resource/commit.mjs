@@ -1,4 +1,4 @@
-import {evaluate, queueReason} from './evaluate.mjs'
+import {evaluate, queueReason, stepsOf} from './evaluate.mjs'
 
 export function createCommit({ledger, facts, buffers, start}) {
 	let chain = Promise.resolve()
@@ -12,8 +12,8 @@ export function createCommit({ledger, facts, buffers, start}) {
 		return locked(() => commitNow(proposal, options))
 	}
 
-	async function commitNow(proposal, {onQueue, manual = false, resume = null, duplicate}) {
-		const snap = typeof facts === 'function' ? await facts() : facts
+	async function commitNow(proposal, {onQueue, manual = false, resume = null, duplicate, scanned = null} = {}) {
+		const snap = scanned ?? (typeof facts === 'function' ? await facts(stepsOf(proposal), ledger.unfinished()) : facts)
 		const buf = typeof buffers === 'function' ? await buffers() : buffers
 		const verdict = evaluate(proposal, snap, ledger.unfinished(), buf)
 		const existing = duplicate?.()
@@ -24,7 +24,7 @@ export function createCommit({ledger, facts, buffers, start}) {
 			onQueue?.(job.id)
 			return {...verdict, jobId: job.id}
 		}
-		const job = await ledger.recordApprove(proposal, verdict.factsRevision, {manual})
+		const job = await ledger.recordApprove(proposal, verdict.factsRevision, {manual, facts: snap})
 		if (start) await start(job)
 		return {...verdict, jobId: job.id}
 	}
@@ -37,23 +37,19 @@ export function createCommit({ledger, facts, buffers, start}) {
 			await ledger.confirm(jobId)
 			return {verdict: 'approve', jobId, done: true}
 		}
-		const snap = typeof facts === 'function' ? await facts() : facts
+		const others = () => ({promises: ledger.unfinished().promises.filter((promise) => promise.jobId !== jobId), jobs: []})
+		const snap = typeof facts === 'function' ? await facts(row.steps.slice(nextIndex), others()) : facts
 		const buf = typeof buffers === 'function' ? await buffers() : buffers
 		if (row.state !== 'running') return null
-		const held = ledger.unfinished()
-		const verdict = evaluate(
-			{steps: row.steps.slice(nextIndex)},
-			snap,
-			{promises: held.promises.filter((promise) => promise.jobId !== jobId), jobs: []},
-			buf,
-		)
+		const verdict = evaluate({steps: row.steps.slice(nextIndex)}, snap, others(), buf)
 		if (verdict.verdict !== 'approve') return {...verdict, jobId, done: false}
-		const job = await ledger.advanceStep(jobId)
+		const job = await ledger.advanceStep(jobId, {facts: snap})
 		if (start) await start(job)
 		return {verdict: 'approve', jobId, done: false}
 	}
 
 	commit.locked = locked
+	commit.now = commitNow
 	commit.finishStep = finishStep
 	return commit
 }

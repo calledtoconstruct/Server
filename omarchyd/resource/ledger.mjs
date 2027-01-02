@@ -1,7 +1,7 @@
 import {randomBytes} from 'node:crypto'
 
 import {readJsonState, writeAtomic} from '../atomic.mjs'
-import {holdsQueue} from './evaluate.mjs'
+import {holdsQueue, readingFor} from './evaluate.mjs'
 
 const SECRET = /pass|secret|token|key|credential/i
 const PRIVATE = /env$|^env|environment|setup|userdata|cloudinit|cloudconfig|config|compose|script$|^script|command|preseed|kickstart|autoinstall|answerfile|runcmd|auth|cert|cookie|bearer|licen[cs]e|private|pwd|^(pin|otp|totp|vars|variables|values|settings|seed|payload|content|contents)$/
@@ -117,7 +117,19 @@ export function createLedger({file}) {
 		return state.jobs.find((row) => row.id === id) ?? null
 	}
 
-	async function recordApprove(proposal, factsRevision, {manual = false} = {}) {
+	function promise(jobId, step, facts) {
+		for (const claim of step?.claims ?? []) {
+			const row = {jobId, machineId: step.machineId, resource: claim.resource, amount: claim.amount}
+			if (claim.resource === 'disk') {
+				const pool = readingFor(facts?.machines?.[step.machineId], claim)?.pool
+				if (claim.at) row.at = claim.at
+				if (pool) row.pool = pool
+			}
+			state.promises.push(row)
+		}
+	}
+
+	async function recordApprove(proposal, factsRevision, {manual = false, facts = null} = {}) {
 		const steps = stepsOf(proposal)
 		const id = randomBytes(8).toString('hex')
 		const row = {
@@ -130,9 +142,7 @@ export function createLedger({file}) {
 			...(manual ? {manual: true} : {}),
 		}
 		state.jobs.push(row)
-		for (const claim of steps[0]?.claims ?? []) {
-			state.promises.push({jobId: id, machineId: steps[0].machineId, resource: claim.resource, amount: claim.amount})
-		}
+		promise(id, steps[0], facts)
 		await save()
 		return structuredClone(row)
 	}
@@ -196,29 +206,23 @@ export function createLedger({file}) {
 		return structuredClone(row)
 	}
 
-	async function advanceStep(id) {
+	async function advanceStep(id, {facts = null} = {}) {
 		const row = job(id)
 		if (!row) return null
 		state.promises = state.promises.filter((promise) => promise.jobId !== id)
 		row.stepIndex = (Number(row.stepIndex) || 0) + 1
 		row.state = 'running'
-		const step = row.steps?.[row.stepIndex]
-		for (const claim of step?.claims ?? []) {
-			state.promises.push({jobId: id, machineId: step.machineId, resource: claim.resource, amount: claim.amount})
-		}
+		promise(id, row.steps?.[row.stepIndex], facts)
 		await save()
 		return structuredClone(row)
 	}
 
-	async function markRunning(id) {
+	async function markRunning(id, {facts = null} = {}) {
 		const row = job(id)
 		if (!row) return null
 		row.state = 'running'
 		delete row.resume
-		const step = row.steps?.[row.stepIndex] ?? row.steps?.[0]
-		for (const claim of step?.claims ?? []) {
-			state.promises.push({jobId: id, machineId: step.machineId, resource: claim.resource, amount: claim.amount})
-		}
+		promise(id, row.steps?.[row.stepIndex] ?? row.steps?.[0], facts)
 		await save()
 		return structuredClone(row)
 	}

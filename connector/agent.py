@@ -599,7 +599,7 @@ def _windows_disks():
         try:
             u = shutil.disk_usage(root)
             if u.total > 0:
-                rows.append({"mount": f"{letter}:", "total": int(u.total), "used": int(u.used)})
+                rows.append({"mount": f"{letter}:", "total": int(u.total), "used": int(u.used), "free": int(u.free)})
         except OSError:
             continue
     return rows[:12]
@@ -692,7 +692,7 @@ def _mac_disks():
         if st.st_dev in seen or u.total <= 0 or (mount != "/" and os.path.realpath(path) == "/"):
             continue
         seen.add(st.st_dev)
-        rows.append({"mount": mount, "total": int(u.total), "used": int(u.used)})
+        rows.append({"mount": mount, "total": int(u.total), "used": int(u.used), "free": int(u.free)})
     return rows[:12]
 
 def _mac_uptime(boot=None):
@@ -970,12 +970,13 @@ def _begin_stat(mount):
         thread.start()
         return thread, box
 
-def disks():
-    if IS_WINDOWS:
-        return _windows_disks()
-    if IS_MAC:
-        return _mac_disks()
-    out, seen, mounts = [], set(), []
+def _pool_key(source, mount, kind, options=""):
+    if kind == "overlay" and mount == "/" and "upperdir=" in options:
+        return "overlay:/"
+    return source.split("/")[0] if kind == "zfs" else source
+
+def _disk_mounts():
+    seen, mounts = set(), []
     for line in read("/proc/mounts").splitlines():
         p = line.split()
         if len(p) < 3:
@@ -988,14 +989,22 @@ def disks():
         root_overlay = p[2] == "overlay" and mount == "/" and len(p) > 3 and "upperdir=" in p[3]
         if p[2] not in REAL_FS and not root_overlay:
             continue
-        key = "overlay:/" if root_overlay else p[0].split("/")[0] if p[2] == "zfs" else p[0]
+        key = _pool_key(p[0], mount, p[2], p[3] if len(p) > 3 else "")
         if key in seen:
             continue
         if any(mount == p or mount.startswith(p + "/") for p in ("/boot", "/snap", "/var/lib/docker", "/var/lib/containers")):
             continue
         seen.add(key)
         mounts.append(mount)
-    jobs = [(mount, *_begin_stat(mount)) for mount in mounts]
+    return mounts
+
+def disks():
+    if IS_WINDOWS:
+        return _windows_disks()
+    if IS_MAC:
+        return _mac_disks()
+    out = []
+    jobs = [(mount, *_begin_stat(mount)) for mount in _disk_mounts()]
     deadline = time.monotonic() + _STAT_TIMEOUT
     for _mount, thread, _box in jobs:
         if thread is None:
@@ -1011,7 +1020,7 @@ def disks():
             continue
         total = st.f_blocks * st.f_frsize
         if total:
-            out.append({"mount": mount, "total": total, "used": total - st.f_bfree * st.f_frsize})
+            out.append({"mount": mount, "total": total, "used": total - st.f_bfree * st.f_frsize, "free": st.f_bavail * st.f_frsize})
     return out[:12]
 
 def _num(s):
@@ -8586,6 +8595,157 @@ def scratch_call(name, args, allowed):
     return fn(args)
 
 
+_facts_lock = threading.Lock()
+_facts_busy = {}
+_FACTS_UNLOCATED = "unlocated"
+
+
+def _begin_facts(key, fn):
+    with _facts_lock:
+        job = _facts_busy.get(key)
+        if job is not None:
+            return job
+        job = {"done": threading.Event(), "value": None, "error": None}
+
+        def work():
+            try:
+                job["value"] = fn()
+            except Exception as e:  # noqa: BLE001
+                job["error"] = e
+            finally:
+                with _facts_lock:
+                    _facts_busy.pop(key, None)
+                job["done"].set()
+
+        _facts_busy[key] = job
+        threading.Thread(target=work, daemon=True).start()
+        return job
+
+
+def _facts_mounts():
+    if IS_WINDOWS or IS_MAC:
+        return []
+    rows = []
+
+    def unescape(text):
+        return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), text)
+
+    for line in read("/proc/mounts").splitlines():
+        p = line.split()
+        if len(p) >= 3:
+            rows.append((unescape(p[0]), unescape(p[1]), p[2], p[3] if len(p) > 3 else ""))
+    return rows
+
+
+def _facts_mount(mounts, path):
+    best = None
+    for row in mounts:
+        mount = row[1]
+        if (mount == "/" or path == mount or path.startswith(mount + "/")) and (best is None or len(mount) >= len(best[1])):
+            best = row
+    return best
+
+
+def _facts_reading(path, mounts):
+    if IS_WINDOWS:
+        u = shutil.disk_usage(path)
+        capacity, free = int(u.total), int(u.free)
+    else:
+        st = os.statvfs(path)
+        capacity, free = st.f_blocks * st.f_frsize, st.f_bavail * st.f_frsize
+    if capacity <= 0:
+        return None
+    row = _facts_mount(mounts, path)
+    pool = _pool_key(*row) if row else str(os.stat(path).st_dev)
+    return {"capacity": capacity, "free": free, "pool": pool}
+
+
+def _facts_nearest(path):
+    while True:
+        try:
+            os.stat(path)
+            return os.path.realpath(path)
+        except (FileNotFoundError, NotADirectoryError):
+            parent = os.path.dirname(path)
+            if parent == path:
+                raise
+            path = parent
+
+
+def _facts_default_mount():
+    if IS_WINDOWS:
+        return (os.environ.get("SystemDrive") or "C:") + "\\"
+    if IS_MAC:
+        return "/System/Volumes/Data" if os.path.isdir("/System/Volumes/Data") else "/"
+    mounts = _disk_mounts()
+    return "/" if "/" in mounts or not mounts else mounts[0]
+
+
+def _facts_incus(mounts):
+    pools = os.path.join(os.environ.get("INCUS_DIR") or "/var/lib/incus", "storage-pools")
+    usual = os.path.join(pools, "default")
+    mounted = sorted({row[1] for row in mounts if os.path.dirname(row[1]) == pools})
+    if usual in mounted or os.path.isdir(usual):
+        return usual
+    return mounted[0] if len(mounted) == 1 else None
+
+
+def _facts_apps():
+    if shutil.which("podman"):
+        if hasattr(os, "getuid") and os.getuid() == 0:
+            return "/var/lib/containers/storage"
+        config = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+        hit = re.search(r"""^\s*graphroot\s*=\s*["']([^"']+)["']""", read(os.path.join(config, "containers", "storage.conf")), re.M)
+        if hit:
+            path = os.path.expanduser(os.path.expandvars(hit.group(1)))
+            if os.path.isabs(path):
+                return path
+        return os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "containers", "storage")
+    if shutil.which("docker"):
+        try:
+            path = json.loads(read("/etc/docker/daemon.json", "{}") or "{}").get("data-root")
+        except (ValueError, AttributeError):
+            path = None
+        return path if isinstance(path, str) and os.path.isabs(path) else "/var/lib/docker"
+    return None
+
+
+def _facts_role(locate, mounts):
+    path = locate()
+    if not path:
+        return _FACTS_UNLOCATED
+    return _facts_reading(_facts_nearest(path), mounts)
+
+
+def resource_facts(args, allowed):
+    args = args if isinstance(args, dict) else {}
+    mounts = _facts_mounts()
+    if "folder" in args:
+        guest = args.get("guest")
+        if guest is None:
+            guest = next((name for name in SCRATCH_GUESTS if (allowed or {}).get(name)), "vms")
+        require_scratch_guest(allowed, guest)
+        folder = check_scratch_path(args["folder"])
+        job = _begin_facts(("folder", folder), lambda: _facts_reading(resolve_scratch_folder(folder), mounts))
+        job["done"].wait(_STAT_TIMEOUT)
+        if isinstance(job["error"], RuntimeError):
+            raise job["error"]
+        return {"disk": job["value"]}
+    mem = meminfo()[0]
+    total = int(mem.get("total") or 0)
+    memory = {"capacity": total, "free": max(0, total - int(mem.get("used") or 0))} if total > 0 else None
+    main = _begin_facts("disk", lambda: _facts_reading(_facts_default_mount(), mounts))
+    roles = {}
+    if not (IS_WINDOWS or IS_MAC):
+        for role, locate in (("vms", lambda: os.path.join(DATA_DIR, "vms")), ("containers", lambda: _facts_incus(mounts)), ("apps", _facts_apps)):
+            roles[role] = _begin_facts(role, lambda locate=locate: _facts_role(locate, mounts))
+    deadline = time.monotonic() + _STAT_TIMEOUT
+    for job in [main, *roles.values()]:
+        job["done"].wait(max(0.0, deadline - time.monotonic()))
+    found = {role: job["value"] for role, job in roles.items() if job["value"] != _FACTS_UNLOCATED}
+    return {"memory": memory, "disk": main["value"], "roles": found}
+
+
 ACTIONS = {"plugin-install": plugin_install, "plugin-remove": plugin_remove, "theme-set": theme_set, "reboot": reboot, "shutdown": shutdown, "suspend": suspend, "host-logs": host_logs, "sign-ins": sign_in_loginctl, "processes-list": processes_list, "processes-end": processes_end, "lan-link": lan_link}
 HELPER = "/usr/local/libexec/omarchy-connector/helper.py"
 VM_HELPER = os.path.join(DATA_DIR, "vm-helper.py")
@@ -11106,6 +11266,8 @@ class Connection:
                     allowed=self.allowed,
                     progress=lambda p: self.send({"op": "progress", "id": msg.get("id"), "percent": p, "step": "download"}),
                 )
+            elif name == "resource-facts":
+                data = resource_facts(msg.get("args") or {}, self.allowed)
             elif name in SCRATCH_ACTIONS or str(name).startswith("scratch-"):
                 data = scratch_call(name, msg.get("args") or {}, allowed=self.allowed)
             elif name in LXC_ACTIONS or str(name).startswith("lxc-"):
