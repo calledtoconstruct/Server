@@ -22,7 +22,7 @@ import {OidcSheet} from './Oidc'
 import {ConnectPage} from './Connect'
 import {NetBootPage} from './NetBoot'
 import {ServerSettings} from './ServerSettings'
-import {WhatsNewSheet, allReleases} from '../WhatsNew'
+import {WhatsNewHistory} from '../WhatsNew'
 import {clearTotpSetupQuery} from './twoFactorQuery'
 import {ReinstallRow} from '../ReinstallCommand'
 import {MIN_PASSWORD_LENGTH, PASSWORD_SHEET_SUBTITLE, browserName, updateFinished, updateStartFailure} from './settingsHelpers'
@@ -330,7 +330,7 @@ export function Settings({
 				<div ref={updateSection} id="software-update" className={showUpdate ? 'settings-update-focus' : undefined}>
 				<Group title="Software update">
 					<Row icon="sparkle" color="var(--pink)" label="What’s new" value={<VersionTag version={boot.touch.version} info={boot.server} />} onClick={() => setNotes(true)} />
-					{notes && <WhatsNewSheet releases={allReleases(boot.touch.version)} version={boot.touch.version} onClose={() => setNotes(false)} />}
+					{notes && <WhatsNewHistory version={boot.touch.version} onClose={() => setNotes(false)} />}
 					<Row icon="server" color="var(--blue)" label="MODC" value={<VersionTag version={boot.server?.version} info={boot.server} />} />
 					{updateError && !updating && (
 						<div className="row static update-error" role="alert">
