@@ -222,7 +222,7 @@ test('claim builders tag disk claims with a location', () => {
 	assert.deepEqual(flat(claims.createWorkClaims(create)), [null, '/d', null])
 	assert.deepEqual(flat(claims.createWorkClaims({...create, kind: 'manual'})), [null, '/i', '/d', null])
 	assert.deepEqual(flat(claims.likeKindClaims({guestBytes: 5, firstAt: '/1', secondAt: '/2'})), [null, '/1', '/2', '/1', '/2', null])
-	assert.deepEqual(flat(claims.likeKindClaims({guestBytes: 5, scratch: false, free: {server: 100}, firstAt: '/1', secondAt: '/2', copyAt: '/m'})), ['/m', '/m'])
+	assert.deepEqual(flat(claims.likeKindClaims({guestBytes: 5, scratch: false, free: {server: 100}, firstAt: '/1', secondAt: '/2', copyAt: '/m'})), ['/m', '/m', '/1', '/2', '/1', '/2'])
 })
 
 async function gateFor(t, facts) {

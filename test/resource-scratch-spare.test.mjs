@@ -324,7 +324,7 @@ test('a direct move writes chunks to joined scratch without a channel', async (t
 	const env = await moveEnv(t, {channel: fakeChannel({old: [HOLD]})})
 	await env.move(DEST)
 	assert.equal(callsOf(env.channel, 'vm-backup').length, 0)
-	assert.equal(callsOf(env.channel, 'scratch-write').some((call) => call.args.name === 'disk0.qcow2'), true)
+	assert.equal(callsOf(env.channel, 'scratch-write').some((call) => /^move-abcd1234-[0-9a-f]+-disk0\.qcow2$/.test(call.args.name)), true)
 	assertSameBytes(env.connector.landed[DEST]['disk0.qcow2'], env.body)
 })
 

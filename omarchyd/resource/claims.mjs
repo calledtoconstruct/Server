@@ -163,7 +163,24 @@ export function moveWorkClaims({guestBytes, sourceId = 'server', destId = 'serve
 	}
 }
 
-export function likeKindClaims({guestBytes, firstBytes, secondBytes, scratchBytes, firstHost = 'server', secondHost = 'server', scratch = true, pools = {}, free = {}, firstAt = '', secondAt = '', copyAt = ''}) {
+function swapSteps(host, swaps) {
+	const cleared = new Map()
+	const written = new Map()
+	const add = (rows, at, amount) => rows.set(at, (rows.get(at) ?? 0) + Math.max(0, Number(amount) || 0))
+	for (const swap of swaps) {
+		add(cleared, swap.firstAt, swap.firstFreed ?? swap.firstBytes)
+		add(cleared, swap.secondAt, swap.secondFreed ?? swap.secondBytes)
+		add(written, swap.firstAt, swap.secondBytes)
+		add(written, swap.secondAt, swap.firstBytes)
+	}
+	const rows = (amounts) => [...amounts].filter(([, amount]) => amount > 0).map(([at, amount]) => disk(amount, at))
+	return [
+		{operation: 'guest.clear', machineId: host, claims: [], releases: rows(cleared)},
+		{operation: 'guest.move.write', machineId: host, claims: rows(written), releases: []},
+	]
+}
+
+export function likeKindClaims({guestBytes, firstBytes, secondBytes, scratchBytes, firstHost = 'server', secondHost = 'server', scratch = true, pools = {}, free = {}, firstAt = '', secondAt = '', copyAt = '', swaps = null}) {
 	const size = Number(guestBytes) || 0
 	const first = Number(firstBytes) > 0 ? Number(firstBytes) : size
 	const second = Number(secondBytes) > 0 ? Number(secondBytes) : size
@@ -179,10 +196,15 @@ export function likeKindClaims({guestBytes, firstBytes, secondBytes, scratchByte
 		if (!bothFit) {
 			return {refused: true, reason: 'Both machines need the working space when no scratch place is chosen.'}
 		}
+		const placed = (swaps ?? [{firstAt, secondAt, firstBytes: first, secondBytes: second}]).filter((swap) => swap.firstAt && swap.secondAt)
+		const apart = firstHost === secondHost && copyAt && placed.some((swap) => swap.firstAt !== swap.secondAt)
+		const spots = new Set(placed.flatMap((swap) => [swap.firstAt, swap.secondAt]))
+		const moved = !apart ? [] : swapSteps(firstHost, spots.size > MAX_MOVE_PLACES ? [{firstAt, secondAt, firstBytes: first, secondBytes: second}] : placed)
 		return {
 			steps: [
 				{operation: 'guest.move.copy', machineId: firstHost, claims: [disk(firstHost === secondHost ? first : second, copyAt || firstAt)], releases: []},
 				{operation: 'guest.move.write', machineId: secondHost, claims: [disk(firstHost === secondHost ? second : first, copyAt || secondAt)], releases: []},
+				...moved,
 			],
 		}
 	}

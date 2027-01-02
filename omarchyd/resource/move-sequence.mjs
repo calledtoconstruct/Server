@@ -1,5 +1,6 @@
 import {RpcError} from '../rpc.mjs'
 import {withInternal} from './internal.mjs'
+import {unresolveJob} from './scratch-files.mjs'
 import {chooseSequence, recordedSequence} from './sequence.mjs'
 
 export function createMoveSequence({machines, containers, resource}) {
@@ -74,7 +75,7 @@ export function createMoveSequence({machines, containers, resource}) {
 			}
 			return {ok: true, moves: done.length}
 		} finally {
-			if (doubt) await Promise.resolve(resource.gate?.unresolve?.(jobId, doubt)).catch(() => {})
+			if (doubt) await unresolveJob(resource.gate, jobId, doubt)
 			await resource.gate.finish(jobId).catch(() => {})
 		}
 	}

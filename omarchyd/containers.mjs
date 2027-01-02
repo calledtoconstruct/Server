@@ -39,7 +39,7 @@ import {
 import {RpcError} from './rpc.mjs'
 import {backupClaims, claimAt, containerCreateClaims, diskClaims, moveClaims, moveWorkClaims, resizeClaims, restoreClaims, startClaims} from './resource/claims.mjs'
 import {internalOf, withInternal} from './resource/internal.mjs'
-import {openScratchWork, relayStream, scratchLocation, scratchSha256, unresolveJob, writeScratchStream} from './resource/scratch-files.mjs'
+import {keptFailure, openScratchWork, relayStream, scratchLocation, scratchSha256, unresolveJob, writeScratchStream} from './resource/scratch-files.mjs'
 import {handOff, startGate} from './guest-handoff.mjs'
 import {buildMovePreview, combineLiveCapabilities, connectorEndsCurrent, incusLiveCapability} from './guest-move.mjs'
 import {containerCpuFit, parseCpuFlags} from './guest-cpu.mjs'
@@ -4776,6 +4776,7 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 		let movedOk = false
 		let exporting = false
 		let removalTried = false
+		let doubt = null
 		let jobId = null
 		const copied = []
 		const note = async (step, done = 0, total = 0) => {
@@ -4906,6 +4907,12 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 			heldMovedFinished.add(holdKey)
 			return {name: n, hostId: dest}
 		} catch (error) {
+			if (useScratch && removalTried) {
+				const kept = moveScratchRemote.get(file) ?? {kind: 'local', dir: moveCopyDirs.get(file)}
+				const where = source === 'server' || dest === 'server' ? await scratchLocation(kept, [file], connector) : `the backups on ${source} (${file})`
+				doubt = `Copy kept in ${where}. Moving ${n} failed while removing the original.`
+				await unresolveJob(resourceGate, resourceJob, doubt, internal.unresolveMove)
+			}
 			const chosen = choice === 'start' || choice === 'copy' || choice === 'relocate'
 			if (choice === 'copy') await clearCopiedFolders(dest, copied, (host, verb, args) => remoteDo(host, verb, args, 60_000))
 			if (connectorMoved && typeof connector?.retargetContainerHost === 'function') {
@@ -4924,16 +4931,13 @@ export function createContainers({run = defaultRun, lanRun = defaultLanRun, rese
 			}
 			if (frozen) await wake(source).catch(() => {})
 			else if (chosen && (copied.length || restored || sent)) await wake(source).catch(() => {})
-			await settle(false, error)
-			throw backupSetupError(error) ?? (error instanceof RpcError ? error : new RpcError('BAD_GATEWAY', String(error?.message ?? error).slice(0, 300)))
+			const failure = backupSetupError(error) ?? (error instanceof RpcError ? error : new RpcError('BAD_GATEWAY', String(error?.message ?? error).slice(0, 300)))
+			const shown = doubt ? keptFailure(failure, doubt) : failure
+			await settle(false, doubt ? shown : error)
+			throw shown
 		} finally {
 			movingContainers.delete(moveKey)
-			const doubtful = useScratch && !movedOk && removalTried
-			if (doubtful) {
-				const kept = moveScratchRemote.get(file) ?? {kind: 'local', dir: moveCopyDirs.get(file)}
-				const where = source === 'server' || dest === 'server' ? await scratchLocation(kept, [file], connector) : `the backups on ${source} (${file})`
-				await unresolveJob(resourceGate, resourceJob, `Moving ${n} failed while removing the original. Its copy is kept in ${where}.`, internal.unresolveMove)
-			}
+			const doubtful = Boolean(doubt)
 			if (resourceJob) await resourceGate.finish(resourceJob).catch(() => {})
 			if (!movedOk && !connectorMoved) dropMovedConnectorHold(holdKey)
 			if (backedUp || (useScratch && exporting)) {

@@ -708,12 +708,49 @@ export async function openScratchWork({place, guest, password, dataDir, connecto
 	return null
 }
 
+export const scratchAttempt = (label) => `${label}-${randomBytes(6).toString('hex')}`
+
+export function ownScratch(work, attempt) {
+	const written = new Set()
+	const named = (name) => `${attempt}-${scratchName(name)}`
+	const writing = (name) => {
+		const file = named(name)
+		written.add(file)
+		return file
+	}
+	return {
+		kind: work.kind,
+		folder: work.folder,
+		guest: work.guest,
+		attempt,
+		streamEndpoint: (name) => work.streamEndpoint(writing(name)),
+		writeChunk: (name, ...rest) => work.writeChunk(writing(name), ...rest),
+		writeStream: (name, ...rest) => work.writeStream(writing(name), ...rest),
+		putFile: (name, ...rest) => work.putFile(writing(name), ...rest),
+		convert: (src, dest, size) => work.convert(named(src), writing(dest), size),
+		readChunk: (name, ...rest) => work.readChunk(named(name), ...rest),
+		stat: (name) => work.stat(named(name)),
+		sha256: (name) => scratchSha256(work, named(name)),
+		remove: async (name) => {
+			if (written.has(named(name))) await work.remove(named(name))
+		},
+		clear: async () => {
+			for (const file of written) await work.remove(file)
+			written.clear()
+		},
+	}
+}
+
 export async function scratchLocation(work, names, connector) {
 	if (work.kind !== 'joined') return join(work.dir, names.length === 1 ? names[0] : '')
 	const id = work.streamEndpoint?.(names[0])?.id
 	const listed = await Promise.resolve().then(() => connector?.list?.()).catch(() => null)
 	const host = (Array.isArray(listed) ? listed : []).find((row) => row?.id === id)?.name || id || 'the scratch computer'
-	return `${join(work.folder, SCRATCH_SUBFOLDER)} on ${host} (${names.join(', ')})`
+	return `${join(work.folder, SCRATCH_SUBFOLDER)} on ${host} (${work.attempt ? `${work.attempt}-*` : names.join(', ')})`
+}
+
+export function keptFailure(error, note) {
+	return new RpcError(error instanceof RpcError ? error.code : 'BAD_GATEWAY', `${note} ${String(error?.message ?? error)}`)
 }
 
 export async function unresolveJob(gate, jobId, note, outer) {

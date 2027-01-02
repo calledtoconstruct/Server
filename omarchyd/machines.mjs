@@ -24,7 +24,7 @@ import {remoteGuestAgentRun} from './remote-guest-agent.mjs'
 import {RpcError} from './rpc.mjs'
 import {backupClaims, claimAt, createWorkClaims, diskClaims, likeKindClaims, moveClaims, moveWorkClaims, resizeClaims, restoreClaims, startClaims, vmCreateClaims} from './resource/claims.mjs'
 import {internalOf, withInternal} from './resource/internal.mjs'
-import {canPull, copyAcross, downloadSize, openScratchWork, pullStreamToFile, pullToScratch, relayStream, scratchLocation, scratchSha256, syncDir, syncFile, unresolveJob, writeScratchStream} from './resource/scratch-files.mjs'
+import {canPull, copyAcross, downloadSize, keptFailure, openScratchWork, ownScratch, pullStreamToFile, pullToScratch, relayStream, scratchAttempt, scratchLocation, scratchSha256, syncDir, syncFile, unresolveJob, writeScratchStream} from './resource/scratch-files.mjs'
 import {inspectDiskImage} from './machine-disk-image.mjs'
 import {createDiskPlaces, SYSTEM_PLACE} from './disk-places.mjs'
 import {hostdevXml, listHostUsb, parseUsbLive} from './usb.mjs'
@@ -544,9 +544,10 @@ export function createMachines({dataDir, catalogUrl = CATALOG_URL, fetchImpl = f
 	function jobUsesScratch(jobId) {
 		return Boolean(jobId && resourceGate?.usesScratch?.(jobId))
 	}
-	function ensureImage(img, onProgress = () => {}, {scratch = false} = {}) {
+	function ensureImage(img, onProgress = () => {}, {scratch = false, own = null} = {}) {
 		const pinned = img.sha256?.toLowerCase() ?? null
-		const downloadKey = `${img.id}\0${scratch ? 'scratch' : 'local'}`
+		const downloadKey = `${img.id}\0${own ? own.attempt : scratch ? 'scratch' : 'local'}`
+		const openWork = async () => own ?? scratchWork()
 		const running = downloads.get(downloadKey)
 		if (running) {
 			if (running.pin === pinned) {
@@ -554,16 +555,16 @@ export function createMachines({dataDir, catalogUrl = CATALOG_URL, fetchImpl = f
 				if (running.progress) onProgress(running.progress)
 				return running.promise
 			}
-			return running.promise.then(() => ensureImage(img, onProgress, {scratch}), () => ensureImage(img, onProgress, {scratch}))
+			return running.promise.then(() => ensureImage(img, onProgress, {scratch, own}), () => ensureImage(img, onProgress, {scratch, own}))
 		}
 		const entry = {progress: 0, listeners: [onProgress], promise: null, pin: pinned, fetching: false}
 		entry.promise = (async () => {
 			const target = imagePath(img)
-			const downloadName = `${img.id}.${img.kind === 'iso' ? 'iso' : 'qcow2'}`
+			const downloadName = `${own?.kind === 'local' ? `${own.attempt}-` : ''}${img.id}.${img.kind === 'iso' ? 'iso' : 'qcow2'}`
 			if (await exists(target)) {
 				if (!pinned || (await cachedPinMatches(target, pinned))) {
 					if (!scratch) return target
-					const cachedWork = await scratchWork()
+					const cachedWork = await openWork()
 					if (!cachedWork) throw new Error('Scratch is needed for this download, and no scratch place is ready.')
 					if (cachedWork.kind === 'joined') {
 						await cachedWork.putFile(downloadName, target)
@@ -576,7 +577,7 @@ export function createMachines({dataDir, catalogUrl = CATALOG_URL, fetchImpl = f
 				await waitUntilImageIdle(target)
 				if (await exists(target) && (!pinned || (await cachedPinMatches(target, pinned)))) {
 					if (!scratch) return target
-					const cachedWork = await scratchWork()
+					const cachedWork = await openWork()
 					if (!cachedWork) throw new Error('Scratch is needed for this download, and no scratch place is ready.')
 					if (cachedWork.kind === 'joined') {
 						await cachedWork.putFile(downloadName, target)
@@ -589,7 +590,7 @@ export function createMachines({dataDir, catalogUrl = CATALOG_URL, fetchImpl = f
 				await rm(target, {force: true})
 				await rm(`${target}.sha256`, {force: true})
 			}
-			const work = scratch ? await scratchWork() : null
+			const work = scratch ? await openWork() : null
 			if (scratch && !work) throw new Error('Scratch is needed for this download, and no scratch place is ready.')
 			const scratchDir = work?.kind === 'local' ? work.dir : null
 			const downloadTarget = scratchDir ? join(scratchDir, downloadName) : target
@@ -660,14 +661,14 @@ export function createMachines({dataDir, catalogUrl = CATALOG_URL, fetchImpl = f
 	function transferView(id) {
 		const imageId = imageWaiters.get(id)
 		if (!imageId) return null
-		const dl = downloads.get(`${imageId}\0local`) || downloads.get(`${imageId}\0scratch`)
+		const dl = downloads.get(`${imageId}\0local`) || downloads.get(`${imageId}\0scratch`) || [...downloads].find(([key]) => key.startsWith(`${imageId}\0`))?.[1]
 		if (!dl?.fetching) return null
 		if (dl.progress > 0) return {state: 'downloading', progress: dl.progress}
 		return {state: 'downloading'}
 	}
-	function downloadFor(machineId, img, scratch = false) {
+	function downloadFor(machineId, img, scratch = false, own = null) {
 		imageWaiters.set(machineId, img.id)
-		return ensureImage(img, () => {}, {scratch}).finally(() => {
+		return ensureImage(img, () => {}, {scratch, own}).finally(() => {
 			if (imageWaiters.get(machineId) === img.id) imageWaiters.delete(machineId)
 		})
 	}
@@ -1440,15 +1441,17 @@ function domainXml(m, kvm, uuid = '') {
 	}
 
 	async function placeRemoteScratchDisk(hostId, guestId, img, diskSizeGb) {
-		const work = await scratchWork()
-		if (!work) throw new RpcError('PRECONDITION_FAILED', 'Scratch is needed for this create, and no scratch place is ready.')
+		const opened = await scratchWork()
+		if (!opened) throw new RpcError('PRECONDITION_FAILED', 'Scratch is needed for this create, and no scratch place is ready.')
+		const attempt = scratchAttempt(`create-${guestId}`)
+		const work = opened.kind === 'joined' ? ownScratch(opened, attempt) : {...opened, attempt}
 		const imageName = `${img.id}.${img.kind === 'iso' ? 'iso' : 'qcow2'}`
 		const backupId = `scratch-${guestId}`
 		const diskName = 'disk0.qcow2'
-		const part = work.kind === 'joined' ? '' : join(work.dir, `${guestId}-disk.qcow2`)
+		const part = work.kind === 'joined' ? '' : join(work.dir, `${attempt}-disk.qcow2`)
 		let staged = false
 		try {
-			const src = await downloadFor(guestId, img, true)
+			const src = await downloadFor(guestId, img, true, work)
 			if (work.kind === 'joined') {
 				await work.convert(imageName, diskName, diskSizeGb)
 				const size = await work.stat(diskName)
@@ -1489,12 +1492,10 @@ function domainXml(m, kvm, uuid = '') {
 				await remoteCall(hostId, 'vm-backup-import', request)
 			}
 		} finally {
-			if (work.kind === 'joined') {
-				await work.remove(imageName)
-				await work.remove(diskName)
-			} else {
+			if (work.kind === 'joined') await work.clear()
+			else {
 				await rm(part, {force: true}).catch(() => {})
-				await rm(join(work.dir, imageName), {force: true}).catch(() => {})
+				await rm(join(work.dir, `${attempt}-${imageName}`), {force: true}).catch(() => {})
 			}
 			if (staged) await remoteCall(hostId, 'vm-backup-delete', {backupId}).catch(() => {})
 		}
@@ -6888,7 +6889,7 @@ function domainXml(m, kvm, uuid = '') {
 	const moveScratchRemote = new Map()
 	function moveStage(backupId) {
 		if (!BACKUP_ID.test(backupId)) throw new RpcError('BAD_REQUEST', 'That backup isn’t valid')
-		return join(moveScratchDirs.get(backupId) || join(dataDir, 'machines', 'move'), backupId)
+		return moveScratchDirs.get(backupId) || join(dataDir, 'machines', 'move', backupId)
 	}
 	async function rememberMoveScratch(backupId, useScratch) {
 		moveScratchDirs.delete(backupId)
@@ -6896,8 +6897,9 @@ function domainXml(m, kvm, uuid = '') {
 		if (!useScratch) return
 		const work = await scratchWork()
 		if (!work) throw new RpcError('PRECONDITION_FAILED', 'Scratch is needed for this move, and no scratch place is ready.')
-		if (work.kind === 'joined') moveScratchRemote.set(backupId, {work, files: []})
-		else moveScratchDirs.set(backupId, work.dir)
+		const attempt = scratchAttempt(backupId)
+		if (work.kind === 'joined') moveScratchRemote.set(backupId, {work: ownScratch(work, attempt), files: []})
+		else moveScratchDirs.set(backupId, join(work.dir, attempt))
 	}
 	async function writeRemoteBytes(work, name, data) {
 		const buf = Buffer.from(data)
@@ -6967,7 +6969,7 @@ function domainXml(m, kvm, uuid = '') {
 		const dir = remote ? '' : moveStage(backupId)
 		if (remote) remote.files = []
 		else {
-			await rm(dir, {recursive: true, force: true})
+			if (!moveScratchDirs.has(backupId)) await rm(dir, {recursive: true, force: true})
 			await mkdir(dir, {recursive: true, mode: 0o700})
 		}
 		for (const {name, file, size, sha256} of files) {
@@ -7011,7 +7013,7 @@ function domainXml(m, kvm, uuid = '') {
 				return
 			}
 			const dir = moveStage(backupId)
-			await rm(dir, {recursive: true, force: true})
+			if (!moveScratchDirs.has(backupId)) await rm(dir, {recursive: true, force: true})
 			await mkdir(dir, {recursive: true, mode: 0o700})
 			for (const d of disks) await run('qemu-img', ['convert', ...(paused ? ['-U'] : []), '-O', 'qcow2', d.file, join(dir, `${d.id}.qcow2`)], {timeout: 6 * 60 * 60_000})
 			await writeFile(join(dir, 'machine.json'), meta, {mode: 0o600})
@@ -7322,18 +7324,54 @@ function domainXml(m, kvm, uuid = '') {
 			if (!other) throw new RpcError('PRECONDITION_FAILED', 'Both machines need the same disks to exchange.')
 			return [disk, other]
 		})
+		const plainRoot = join(dataDir, 'machines', 'move')
+		const joinedName = (machine, disk) => `${machine.id}-${disk.id}.qcow2`
+		const earlierIn = async (root) => {
+			const names = await readdir(root).catch((error) => {
+				if (error?.code === 'ENOENT') return []
+				throw error
+			})
+			for (const name of names) {
+				const pair = /^exchange-([^-]+)-([^-]+)$/.exec(name)?.slice(1)
+				if (!pair?.some((id) => id === first.id || id === second.id)) continue
+				const dir = join(root, name)
+				if ((await readdir(dir).catch(() => [name])).length) return dir
+			}
+			return null
+		}
+		const earlierOn = async (scratch) => {
+			if (scratch?.kind === 'local') return earlierIn(scratch.dir)
+			if (scratch?.kind !== 'joined') return null
+			const found = []
+			for (const machine of [first, second]) {
+				for (const disk of disksOf(machine)) if (await scratch.stat(joinedName(machine, disk))) found.push(joinedName(machine, disk))
+			}
+			return found.length ? scratchLocation(scratch, found, connector) : null
+		}
+		const refuseEarlier = (left) => {
+			if (left) throw new RpcError('PRECONDITION_FAILED', `An earlier exchange left disk copies in ${left}. Recover or remove them before exchanging these machines again.`)
+		}
+		refuseEarlier(await earlierIn(plainRoot))
+		let unchecked = false
+		refuseEarlier(await scratchWork().then(earlierOn).catch(() => ((unchecked = true), null)))
 		let firstTotal = 0
 		let secondTotal = 0
+		const swapsAt = []
 		for (const [left, right] of pairs) {
-			firstTotal += (await stat(left.file).catch(() => null))?.size || guestBytes(first)
-			secondTotal += (await stat(right.file).catch(() => null))?.size || guestBytes(second)
+			const firstFreed = (await stat(left.file).catch(() => null))?.size || 0
+			const secondFreed = (await stat(right.file).catch(() => null))?.size || 0
+			const firstBytes = firstFreed || guestBytes(first)
+			const secondBytes = secondFreed || guestBytes(second)
+			firstTotal += firstBytes
+			secondTotal += secondBytes
+			if (resourceGate) swapsAt.push({firstAt: await diskAt(first, left.file), secondAt: await diskAt(second, right.file), firstBytes, secondBytes, firstFreed, secondFreed})
 		}
 		const size = Math.max(firstTotal, secondTotal, 1)
 		const scratchHold = firstTotal + secondTotal
 		const fs = await statfs(dataDir)
 		const free = fs.bavail * fs.bsize
 		const place = scratchPlace()
-		const where = resourceGate ? {firstAt: await diskAt(first), secondAt: await diskAt(second), copyAt: vmAt('server', join(base, 'move'))} : {}
+		const where = resourceGate ? {firstAt: await diskAt(first), secondAt: await diskAt(second), copyAt: vmAt('server', join(base, 'move')), swaps: swapsAt} : {}
 		const claimsWith = (scratch, room) => likeKindClaims({
 			guestBytes: size,
 			firstBytes: firstTotal,
@@ -7359,38 +7397,7 @@ function domainXml(m, kvm, uuid = '') {
 			}
 		}
 		const useScratch = (built.steps ?? []).some((step) => step.machineId === 'scratch')
-		const plainRoot = join(dataDir, 'machines', 'move')
-		const joinedName = (machine, disk) => `${machine.id}-${disk.id}.qcow2`
-		const earlierIn = async (root) => {
-			const names = await readdir(root).catch((error) => {
-				if (error?.code === 'ENOENT') return []
-				throw error
-			})
-			for (const name of names) {
-				const pair = /^exchange-([^-]+)-([^-]+)$/.exec(name)?.slice(1)
-				if (!pair?.some((id) => id === first.id || id === second.id)) continue
-				const dir = join(root, name)
-				if ((await readdir(dir).catch(() => [name])).length) return dir
-			}
-			return null
-		}
-		const earlierOn = async (scratch) => {
-			if (scratch?.kind === 'local') return earlierIn(scratch.dir)
-			if (scratch?.kind !== 'joined') return null
-			const found = []
-			for (const machine of [first, second]) {
-				for (const disk of disksOf(machine)) if (await scratch.stat(joinedName(machine, disk))) found.push(joinedName(machine, disk))
-			}
-			return found.length ? scratchLocation(scratch, found, connector) : null
-		}
-		const refuseEarlier = async (scratch) => {
-			const left = (await earlierIn(plainRoot)) ?? (useScratch ? await earlierOn(scratch) : await scratchWork().then(earlierOn).catch(() => null))
-			if (left) throw new RpcError('PRECONDITION_FAILED', `An earlier exchange left disk copies in ${left}. Recover or remove them before exchanging these machines again.`)
-		}
-		if (probing) {
-			await refuseEarlier(useScratch ? await scratchWork() : null)
-			return built.steps
-		}
+		if (probing) return built.steps
 		const resourceJob = held?.job ?? null
 		if (held) held.taken = true
 		let work = null
@@ -7412,7 +7419,7 @@ function domainXml(m, kvm, uuid = '') {
 				if (await liveHash(row) === row.hash) continue
 				try {
 					if (await heldHash(row) !== row.hash) throw new Error('The held copy did not verify.')
-					if (work) await rm(row.path, {force: true})
+					await rm(row.path, {force: true})
 					restore.push(row)
 				} catch {
 					whole = false
@@ -7435,7 +7442,7 @@ function domainXml(m, kvm, uuid = '') {
 			work = useScratch ? await scratchWork() : null
 			heldDir = join(work?.kind === 'local' ? work.dir : plainRoot, `exchange-${first.id}-${second.id}`)
 			if (useScratch && !work) throw new RpcError('PRECONDITION_FAILED', 'This scratch place can’t hold the exchange yet.')
-			await refuseEarlier(work)
+			if (work && unchecked) refuseEarlier(await earlierOn(work))
 			const swaps = []
 			for (const [left, right] of pairs) {
 				const side = async (machine, disk, label) => {
@@ -7468,15 +7475,12 @@ function domainXml(m, kvm, uuid = '') {
 				await syncDir(dirname(heldDir))
 				await syncDir(dirname(dirname(heldDir)))
 			}
-			if (work) {
-				for (const row of sides) {
-					touched.push(row)
-					await rm(row.path)
-				}
+			for (const row of sides) {
+				touched.push(row)
+				await rm(row.path)
 			}
-			const writes = work ? [...swaps.map(([left, right]) => [right, left]), ...swaps.map(([left, right]) => [left, right])] : swaps.flatMap(([left, right]) => [[right, left], [left, right]])
+			const writes = [...swaps.map(([left, right]) => [right, left]), ...swaps.map(([left, right]) => [left, right])]
 			for (const [from, to] of writes) {
-				if (!work) touched.push(to)
 				await putBack(from, to)
 				if (await fileSha256(to.path) !== from.hash) throw new RpcError('PRECONDITION_FAILED', 'The final copy did not verify.')
 			}
@@ -7490,7 +7494,7 @@ function domainXml(m, kvm, uuid = '') {
 				throw error
 			}
 			const where = work?.kind === 'joined' ? await scratchLocation(work, sides.map((row) => row.name), connector) : heldDir
-			const note = `Exchanging ${first.name} and ${second.name} failed and their disks couldn’t all be put back. The copies are kept in ${where}.`
+			const note = `Copies kept in ${where}. Exchanging ${first.name} and ${second.name} failed and their disks couldn’t all be put back.`
 			await unresolveJob(resourceGate, resourceJob, note)
 			throw new RpcError('BAD_GATEWAY', `${note} ${String(error?.message ?? error)}`)
 		} finally {
@@ -7560,6 +7564,7 @@ function domainXml(m, kvm, uuid = '') {
 		let suspended = false
 		let sourceDropped = false
 		let removalTried = false
+		let doubt = null
 		let jobId = null
 		const copied = []
 		const note = async (step, done = 0, total = 0) => {
@@ -7689,6 +7694,12 @@ function domainXml(m, kvm, uuid = '') {
 			moveOk = true
 			return {id: m.id, hostId: dest}
 		} catch (error) {
+			const remote = moveScratchRemote.get(backupId)
+			if (removalTried && (remote || moveScratchDirs.has(backupId))) {
+				const where = remote ? await scratchLocation(remote.work, remote.files, connector) : moveStage(backupId)
+				doubt = `Copy kept in ${where}. Moving ${m.name} failed while removing the original.`
+				await unresolveJob(resourceGate, resourceJob, doubt, internal.unresolveMove)
+			}
 			if (!sourceDropped) {
 				m.hostId = savedHost
 				m.layout = savedLayout
@@ -7717,25 +7728,19 @@ function domainXml(m, kvm, uuid = '') {
 					}
 				}
 			}
-			await settle(false, error)
-			throw error instanceof RpcError ? error : engineFailure(error, m.name, 'move')
+			const failure = error instanceof RpcError ? error : engineFailure(error, m.name, 'move')
+			const shown = doubt ? keptFailure(failure, doubt) : failure
+			await settle(false, doubt ? shown : error)
+			throw shown
 		} finally {
-			const staged = moveScratchDirs.get(backupId)
+			const staged = moveScratchDirs.has(backupId)
 			const remote = moveScratchRemote.get(backupId)
-			const doubtful = !moveOk && removalTried && Boolean(staged || remote)
-			if (doubtful) {
-				const where = staged ? moveStage(backupId) : await scratchLocation(remote.work, remote.files, connector)
-				await unresolveJob(resourceGate, resourceJob, `Moving ${m.name} failed while removing the original. Its copy is kept in ${where}.`, internal.unresolveMove)
-			} else await dropMoveBackup(source, backupId).catch(() => {})
-			if (!doubtful || !staged || dest !== 'server') await dropMoveBackup(dest, backupId).catch(() => {})
-			if (!doubtful) {
-				if (staged && source !== 'server' && dest !== 'server') await dropMoveBackup('server', backupId).catch(() => {})
-				moveScratchDirs.delete(backupId)
-				if (remote) {
-					for (const name of remote.files) await remote.work.remove(name)
-					moveScratchRemote.delete(backupId)
-				}
-			}
+			if (!doubt) await dropMoveBackup(source, backupId).catch(() => {})
+			if (!doubt || !staged || dest !== 'server') await dropMoveBackup(dest, backupId).catch(() => {})
+			if (!doubt && staged && source !== 'server' && dest !== 'server') await dropMoveBackup('server', backupId).catch(() => {})
+			if (!doubt && remote) await remote.work.clear()
+			moveScratchDirs.delete(backupId)
+			moveScratchRemote.delete(backupId)
 			busy.delete(m.id)
 			await save().catch(() => {})
 			if (resourceJob) await resourceGate.finish(resourceJob).catch(() => {})

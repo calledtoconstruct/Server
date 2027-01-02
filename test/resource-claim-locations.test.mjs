@@ -168,7 +168,7 @@ test('machine claims name the folder each operation writes', async (t) => {
 		['machines.backup', {id: 'aaaaaaaa'}, [env.backups]],
 		['machines.restoreBackup', {backupId: BACKUP}, [env.vms]],
 		['machines.restoreOrphaned', {id: 'gonevm01'}, [env.vms]],
-		['machines.exchange', SWAP, [env.move, env.move]],
+		['machines.exchange', SWAP, [env.move, env.move, onPool, join(env.vms, 'bbbbbbbb'), onPool, join(env.vms, 'bbbbbbbb')]],
 		['machines.move', {id: 'aaaaaaaa', hostId: DEST, mode: 'offline'}, [env.move, 'vms', onPool]],
 	]
 	for (const [name, input, want] of cases) assert.deepEqual(places(await held(env, g, name, input)), want, `${name} ${JSON.stringify(input)}`)

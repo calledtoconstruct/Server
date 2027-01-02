@@ -10,9 +10,9 @@ import {test} from 'node:test'
 
 import {createContainers} from '../omarchyd/containers.mjs'
 import {createMachines} from '../omarchyd/machines.mjs'
-import {moveClaims, moveWorkClaims} from '../omarchyd/resource/claims.mjs'
+import {likeKindClaims, moveClaims, moveWorkClaims} from '../omarchyd/resource/claims.mjs'
 import {createCommit} from '../omarchyd/resource/commit.mjs'
-import {evaluate} from '../omarchyd/resource/evaluate.mjs'
+import {evaluate, sharesScratchPool} from '../omarchyd/resource/evaluate.mjs'
 import {createGate} from '../omarchyd/resource/gate.mjs'
 import {createLedger} from '../omarchyd/resource/ledger.mjs'
 import {createMoveSequence} from '../omarchyd/resource/move-sequence.mjs'
@@ -108,6 +108,8 @@ const agent = (id, ability) => ({id, name: id === HOLD ? 'Holder' : id, online: 
 const vmKey = (id, backupId, name) => channelKey(id, {store: 'vm', backupId, name})
 const guestKey = (id, name) => channelKey(id, {store: 'guest', name})
 const heldOn = (channel) => [...channel.files.keys()].filter((key) => key.startsWith(HOLD)).map((key) => key.split(':').at(-1)).sort()
+const ATTEMPT = /^move-abcd1234-[0-9a-f]+-/
+const logical = (names) => names.map((name) => name.replace(ATTEMPT, '')).sort()
 
 function vmConnector(channel, on, backup = {}) {
 	return {
@@ -142,17 +144,21 @@ const machine = (id, disks, extra = {}) => ({
 	layout: {firmware: 'bios', machineType: 'q35', nic: 'virtio', video: 'vga', disks}, ...extra,
 })
 
-async function moveEnv(t, {local = false, from = SOURCE, direct = true, channel = fakeChannel()} = {}) {
+async function moveEnv(t, {local = false, from = SOURCE, direct = true, channel = fakeChannel(), name = 'abcd1234'} = {}) {
 	const root = await tempDir(t)
 	const data = join(root, 'data')
 	const scratch = join(root, 'scratch')
+	const catalog = join(root, 'catalog.json')
+	const image = Buffer.from('catalog image')
+	await writeFile(join(root, 'kvm'), '')
+	await writeFile(catalog, JSON.stringify({version: 1, images: [{id: 'testos-amd64', name: 'TestOS', version: '1', arch: 'amd64', kind: 'cloud', url: 'https://example.test/test.qcow2', sha256: sha256(image), sizeMb: 1, adminGroup: 'sudo'}]}))
 	const guest = join(data, 'machines', 'vms', 'abcd1234')
 	const body = randomBytes(3000)
 	const place = local ? {kind: 'server', path: scratch} : joined
 	await mkdir(guest, {recursive: true})
 	await mkdir(scratch)
 	if (from === 'server') await writeFile(join(guest, 'disk.qcow2'), body)
-	await writeFile(join(data, 'machines', 'machines.json'), JSON.stringify({machines: [machine('abcd1234', [disk('disk0', from === 'server' ? join(guest, 'disk.qcow2') : 'disk.qcow2')], {hostId: from})]}))
+	await writeFile(join(data, 'machines', 'machines.json'), JSON.stringify({machines: [machine('abcd1234', [disk('disk0', from === 'server' ? join(guest, 'disk.qcow2') : 'disk.qcow2')], {hostId: from, name})]}))
 	channel.files.set(guestKey(SOURCE, 'disk.qcow2'), body)
 	const state = {local: {}, on: {
 		'vm-guest-files': (id, args) => JSON.stringify(direct
@@ -162,7 +168,11 @@ async function moveEnv(t, {local = false, from = SOURCE, direct = true, channel 
 	const g = await ledgerGate(t)
 	const machines = createMachines({
 		dataDir: data,
-		run: async (cmd, args = []) => {
+		catalogUrl: `file://${catalog}`,
+		catalogTtlMs: 0,
+		fetchImpl: async () => new Response(image, {status: 200, headers: {'content-length': String(image.length)}}),
+		run: async (cmd, args = [], opts) => {
+			if (cmd === 'openssl') return execFileSync('openssl', args, {input: opts?.input}).toString()
 			const verb = cmd === 'virsh' ? (args[0] === '-c' ? args[2] : args[0]) : args[0]
 			const answer = await state.local[verb]?.(args)
 			if (answer !== undefined) return answer
@@ -171,15 +181,26 @@ async function moveEnv(t, {local = false, from = SOURCE, direct = true, channel 
 			if (cmd === 'virsh') return verb === 'list' ? ` Id   Name   State\n------------------\n${from === 'server' ? ' -    omarchy-abcd1234   shut off\n' : ''}` : '10\n'
 			return ''
 		},
-		kvmDevice: join(root, 'no-kvm'),
+		kvmDevice: join(root, 'kvm'),
 		resourceScratch: () => place,
 		resourceGate: g.gate,
 		connector: vmConnector(channel, state.on, {'disk0.qcow2': body, 'machine.json': Buffer.from('{}')}),
 	})
 	await machines.ready
-	const stage = join(scratch, 'modc-scratch', 'move-abcd1234')
+	const work = join(scratch, 'modc-scratch')
+	const stages = async () => (await readdir(work).catch(() => [])).map((entry) => join(work, entry))
+	const stage = async () => (await stages())[0] ?? join(work, 'missing')
 	const input = (to = DEST) => ({id: 'abcd1234', hostId: to, mode: 'offline'})
-	const left = async () => (local ? (await readdir(stage).catch(() => [])).sort() : heldOn(channel))
+	const left = async () => (local ? (await Promise.all((await stages()).map((dir) => readdir(dir)))).flat().sort() : logical(heldOn(channel)))
+	const kept = async () => (local
+		? (await Promise.all((await stages()).map(async (dir) => (await readdir(dir)).map((entry) => [join(dir, entry), sha256(readFileSync(join(dir, entry)))])))).flat().sort()
+		: heldOn(channel).map((entry) => [entry, sha256(channel.files.get(channel.scratchKey(HOLD, entry)))]))
+	const create = async () => {
+		const done = g.finished
+		const {id} = await machines.procedures['machines.create'].run({name: 'Fresh', osId: 'testos-amd64', cores: 1, memoryGb: 1, diskSizeGb: 10, username: 'chris', password: 'hunter2', connector: false, hostId: DEST})
+		await until(() => g.finished > done)
+		return JSON.parse(await readFile(join(data, 'machines', 'machines.json'), 'utf8')).machines.find((m) => m.id === id)
+	}
 	const staged = () => [...channel.files.keys()].filter((key) => key.includes(':vm:'))
 	const failImport = () => {
 		state.on['vm-backup-import'] = () => {
@@ -203,7 +224,12 @@ async function moveEnv(t, {local = false, from = SOURCE, direct = true, channel 
 		}
 		state.local.list = () => (tried ? ' Id   Name   State\n------------------\n 1    omarchy-abcd1234   running\n' : undefined)
 	}
-	return {data, scratch, stage, place, body, channel, machines, state, g, input, left, staged, failImport, failRemoval, move: (to) => machines.procedures['machines.move'].run(input(to))}
+	const heal = () => {
+		delete state.on['vm-undefine']
+		delete state.on['vm-state']
+		state.local = {}
+	}
+	return {data, scratch, stage, stages, kept, create, heal, place, body, channel, machines, state, g, input, left, staged, failImport, failRemoval, move: (to) => machines.procedures['machines.move'].run(input(to), {auth: {}})}
 }
 
 const ROUTES = [
@@ -253,7 +279,7 @@ test('a scratch move that fails while copying removes the partial copy', async (
 				const write = channel.call
 				channel.call = async (id, verb, args) => {
 					const row = await write(id, verb, args)
-					if (verb === 'scratch-write' && args.name === 'disk0.qcow2') throw refused('copy refused')
+					if (verb === 'scratch-write' && args.name.endsWith('disk0.qcow2')) throw refused('copy refused')
 					return row
 				}
 			}
@@ -282,14 +308,68 @@ test('a scratch move that fails after trying to remove its source keeps the copy
 		for (const route of ROUTES) {
 			const env = await moveEnv(t, {local, ...route})
 			env.failRemoval()
-			await assert.rejects(env.move(route.to), /refused|could not be removed/)
+			const shown = shownErrors(env.machines)
+			const error = await env.move(route.to).catch((caught) => caught)
+			assert.match(error.message, /refused|could not be removed/)
 			assert.deepEqual(await env.left(), ['disk0.qcow2', 'machine.json'], route.name)
 			const job = env.g.job()
 			assert.equal(job.state, 'unresolved', route.name)
-			assert.ok(job.note.includes(local ? env.stage : '/mnt/scratch/modc-scratch'), job.note)
-			if (!local) assert.ok(job.note.includes('Holder') && job.note.includes('disk0.qcow2'), job.note)
+			assert.ok(job.note.includes(local ? await env.stage() : '/mnt/scratch/modc-scratch'), job.note)
+			if (!local) assert.ok(job.note.includes('Holder') && heldOn(env.channel).every((entry) => ATTEMPT.test(entry) && job.note.includes(`${ATTEMPT.exec(entry)[0]}*`)), job.note)
+			assert.ok(error.message.includes(job.note), error.message)
+			assert.equal(shown.length, 1)
+			assert.ok(shown[0].includes(job.note), shown[0])
 		}
 	}
+})
+
+function shownErrors(manager) {
+	const shown = []
+	manager.bindJobs({begin: async () => ({id: 'transfer-1'}), progress: async () => {}, finish: async (_auth, _id, ok, error) => void (ok || shown.push(error))})
+	return shown
+}
+
+test('later scratch work leaves a kept move copy alone after its job is released', async (t) => {
+	for (const local of [true, false]) {
+		for (const route of [ROUTES[0], ROUTES[2], ROUTES[4]]) {
+			const env = await moveEnv(t, {local, ...route})
+			env.failRemoval()
+			await assert.rejects(env.move(route.to), /refused|could not be removed/)
+			const kept = await env.kept()
+			assert.equal(kept.length, 2)
+			await env.g.gate.release(env.g.job().id)
+			env.heal()
+
+			assert.equal((await env.create()).errorMessage, undefined)
+			assert.deepEqual(await env.kept(), kept, route.name)
+
+			const refuse = () => {
+				throw refused('early refusal')
+			}
+			if (route.from === 'server') env.state.local[local ? 'convert' : 'info'] = refuse
+			else env.state.on[route.direct ? 'vm-guest-files' : 'vm-backup'] = ((answer) => (id, args) => (route.direct && !args.hash ? answer(id, args) : refuse()))(env.state.on['vm-guest-files'])
+			await assert.rejects(env.move(route.to), /early refusal/)
+			assert.deepEqual(await env.kept(), kept, route.name)
+			env.heal()
+			delete env.state.on['vm-backup']
+			if (route.direct) env.state.on['vm-guest-files'] = (id, args) => JSON.stringify({ready: true, files: args.disks.map((d) => ({name: `${d.id}.qcow2`, file: d.file, size: env.body.length, stamp: '1:2:3', ...(args.hash ? {sha256: sha256(env.body)} : {})}))})
+
+			await env.move(route.to)
+			assert.equal(env.g.job().state, 'confirmed')
+			assert.deepEqual(await env.kept(), kept, route.name)
+		}
+	}
+})
+
+test('a remote create through joined scratch uses its own names', async (t) => {
+	const env = await moveEnv(t)
+	for (const name of ['disk0.qcow2', 'testos-amd64.qcow2']) env.channel.files.set(env.channel.scratchKey(HOLD, name), Buffer.from('older copy'))
+	const before = await env.kept()
+	assert.equal((await env.create()).errorMessage, undefined)
+	assert.deepEqual(await env.kept(), before)
+	const used = env.channel.calls.filter((call) => call.verb.startsWith('scratch-')).flatMap((call) => [call.args.name, call.args.src, call.args.dest]).filter(Boolean)
+	assert.ok(used.length > 0)
+	for (const name of [...used, ...env.channel.streams.filter((s) => s.spec.store === 'scratch').map((s) => s.spec.name)]) assert.match(name, /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,179}$/)
 })
 
 const WEB = {name: 'web', type: 'container', status: 'Stopped', config: {}, devices: {}, expanded_devices: {root: {type: 'disk', path: '/', size: '8GiB'}}}
@@ -367,7 +447,9 @@ test('a container move that fails while deleting its source keeps the copy unres
 	for (const local of [true, false]) {
 		const env = await containerEnv(t, {local})
 		env.state.fail = 'delete'
-		await assert.rejects(env.move(), /delete refused/)
+		const shown = shownErrors(env.containers)
+		const error = await env.move().catch((caught) => caught)
+		assert.match(error.message, /delete refused/)
 		const left = await env.left()
 		assert.equal(left.length, 2)
 		const job = env.g.job()
@@ -375,10 +457,13 @@ test('a container move that fails while deleting its source keeps the copy unres
 		assert.ok(job.note.includes(local ? join(env.work, left[0]) : '/mnt/scratch/modc-scratch'), job.note)
 		assert.ok(job.note.includes(left[0]), job.note)
 		if (!local) assert.ok(job.note.includes('Holder'), job.note)
+		assert.ok(error.message.includes(job.note), error.message)
+		assert.equal(shown.length, 1)
+		assert.ok(shown[0].includes(job.note), shown[0])
 	}
 })
 
-async function exchangeEnv(t, {kind = 'local', link = false, gated = true, place} = {}) {
+async function exchangeEnv(t, {kind = 'local', link = false, gated = true, place, name} = {}) {
 	const root = await tempDir(t)
 	const data = join(root, 'data')
 	const scratch = join(root, 'scratch')
@@ -399,7 +484,7 @@ async function exchangeEnv(t, {kind = 'local', link = false, gated = true, place
 		if (link) await symlink(real, file)
 		files.push(real)
 		before.push(body)
-		rows.push(machine(id, [disk('disk0', file)]))
+		rows.push(machine(id, [disk('disk0', file)], name ? {name} : {}))
 	}
 	await writeFile(join(data, 'machines', 'machines.json'), JSON.stringify({machines: rows}))
 	const channel = fakeChannel()
@@ -566,6 +651,72 @@ test('an exchange without scratch replaces live disks by rename and keeps mode a
 	}
 })
 
+test('an exchange without scratch clears every target before writing or restoring', async (t) => {
+	const env = await exchangeEnv(t, {kind: 'plain'})
+	const present = () => env.files.slice(0, 2).map((file) => existsSync(file))
+	const seen = []
+	const log = []
+	await watchSyncs(t, (path) => void log.push(`sync ${path}`))
+	watchFs(t, 'rm', (path) => void log.push(`rm ${path}`))
+	watchFs(t, 'rename', (from, to) => {
+		if (!env.files.includes(to)) return
+		seen.push(present())
+		if (seen.length === 2) writeFileSync(from, 'spoiled')
+	})
+	await assert.rejects(env.exchange(), /final copy did not verify/)
+	assert.deepEqual(seen[0], [false, false])
+	assert.deepEqual(seen[2], [false, false])
+	assertSameBytes(env.now(), env.before)
+	const removed = log.indexOf(`rm ${env.files[0]}`)
+	for (const path of [join(env.held, 'disk0-first.qcow2'), join(env.held, 'disk0-second.qcow2'), env.held]) assert.ok(log.slice(0, removed).includes(`sync ${path}`), path)
+})
+
+const pooled = (free, same = false) => {
+	const reading = (pool) => ({capacity: 100_000, free: free[pool], pool})
+	return {revision: 1, machines: {
+		server: {id: 'server', state: 'current', resources: {disk: reading('m')}, pools: {'/m': reading('m'), '/1': reading('p'), '/2': reading(same ? 'p' : 'q')}},
+		scratch: {id: 'scratch', state: 'current', resources: {disk: reading('m')}},
+	}}
+}
+const plainSwap = (extra = {}) => likeKindClaims({guestBytes: 900, firstBytes: 300, secondBytes: 900, scratch: false, free: {server: Infinity}, firstAt: '/1', secondAt: '/2', copyAt: '/m', ...extra})
+const verdictIn = (built, facts) => evaluate(built, facts, {promises: [], jobs: []}, buffers).verdict
+
+test('an exchange without scratch claims the growth on each disk’s pool', () => {
+	const built = plainSwap()
+	assert.equal(verdictIn(built, pooled({m: 2000, p: 500, q: 10})), 'reject')
+	assert.equal(verdictIn(built, pooled({m: 2000, p: 700, q: 10})), 'approve')
+	assert.equal(verdictIn(built, pooled({m: 1300, p: 10, q: 10}, true)), 'approve')
+	assert.equal(verdictIn(built, pooled({m: 1000, p: 5000, q: 5000})), 'reject')
+	const swapped = plainSwap({firstBytes: 900, secondBytes: 300})
+	assert.equal(verdictIn(swapped, pooled({m: 2000, p: 10, q: 500})), 'reject')
+	assert.equal(verdictIn(swapped, pooled({m: 2000, p: 10, q: 700})), 'approve')
+	const spread = plainSwap({firstBytes: 400, secondBytes: 1000, swaps: [
+		{firstAt: '/1', secondAt: '/1', firstBytes: 100, secondBytes: 100},
+		{firstAt: '/1', secondAt: '/2', firstBytes: 300, secondBytes: 900},
+	]})
+	assert.equal(verdictIn(spread, pooled({m: 2000, p: 500, q: 10})), 'reject')
+	assert.equal(verdictIn(spread, pooled({m: 2000, p: 700, q: 10})), 'approve')
+	const both = {steps: [...built.steps, ...likeKindClaims({guestBytes: 900, firstAt: '/1', secondAt: '/2'}).steps]}
+	assert.equal(sharesScratchPool(pooled({m: 2000, p: 700, q: 10}), both), true)
+	const apart = pooled({m: 2000, p: 700, q: 10})
+	apart.machines.scratch.resources.disk.pool = 'z'
+	assert.equal(sharesScratchPool(apart, both), false)
+})
+
+test('notes keep their location when names are long', async (t) => {
+	const name = 'n'.repeat(400)
+	const env = await exchangeEnv(t, {name})
+	watchFs(t, 'rename', (_from, to) => {
+		if (env.files.includes(to)) throw new Error('disk failed')
+	})
+	await assert.rejects(env.exchange(), /disk failed/)
+	assert.ok(env.g.job().note.includes(env.held), env.g.job().note)
+	const vm = await moveEnv(t, {local: true, name})
+	vm.failRemoval()
+	await assert.rejects(vm.move(DEST))
+	assert.ok(vm.g.job().note.includes(await vm.stage()), vm.g.job().note)
+})
+
 test('an exchange flushes the folder holding modc-scratch before removing originals', async (t) => {
 	const env = await exchangeEnv(t)
 	const log = []
@@ -667,7 +818,7 @@ test('scratch left in doubt inside a move sequence leaves the sequence unresolve
 	await assert.rejects(first.sequence.run({moves: [vm.input()]}), /removal refused/)
 	const [job] = first.resource.ledger.snapshot().jobs
 	assert.equal(job.state, 'unresolved')
-	assert.ok(job.note.includes(vm.stage), job.note)
+	assert.ok(job.note.includes(await vm.stage()), job.note)
 
 	const ct = await containerEnv(t)
 	ct.state.fail = 'delete'
@@ -682,6 +833,18 @@ test('scratch left in doubt inside a move sequence leaves the sequence unresolve
 	const third = await sequenceOver(t, clean, {containers: clean.containers})
 	await assert.rejects(third.sequence.run({moves: [clean.input]}), /refused/)
 	assert.equal(third.resource.ledger.snapshot().jobs[0].state, 'confirmed')
+})
+
+test('a move sequence logs a failure to mark its job unresolved', async (t) => {
+	const vm = await moveEnv(t, {local: true})
+	vm.failRemoval()
+	const {resource, sequence} = await sequenceOver(t, vm, {machines: vm.machines})
+	resource.gate.unresolve = async () => {
+		throw new Error('ledger is full')
+	}
+	const logged = t.mock.method(console, 'error', () => {})
+	await assert.rejects(sequence.run({moves: [vm.input()]}), /removal refused/)
+	assert.ok(logged.mock.calls.some((call) => call.arguments.includes('ledger is full')))
 })
 
 async function createEnv(t, {local, kind = 'cloud', fail}) {
